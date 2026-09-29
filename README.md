@@ -36,10 +36,14 @@ omp 没有给外部渠道留注册口（全仓无 `registerChannel`/`channelAdap
 
 - 出站：`IrcBus` 只要求 `registry.get(id).session.deliverIrcMessage(msg)`（`irc/bus.ts:171`）——peer 的 session 可以是替身；
 - 入站：主会话自己的 `deliverIrcMessage` 就是宿主生成卡片/唤起轮次的入口（`session/irc-bridge.ts:177`）；
-- 其余对 `ref.session` 的访问全是可选链，或被 `status === "running"` 挡住（`job-control.ts:436`、`agent-hub-renderer.ts:111`、`history-protocol.ts:392`、`registry-helpers.ts:52`）——peer 用 `status:"idle"` + 5 个成员即可：
+- 其余对 `ref.session` 的访问全是可选链，或被 `status === "running"` 挡住（`job-control.ts:436`、`agent-hub-renderer.ts:111`、`history-protocol.ts:392`、`registry-helpers.ts:52`）——peer 用 `status:"idle"` + 下面这几个成员即可：
 
 ```ts
-{ isStreaming: false, messages: [], deliverIrcMessage(), drainPendingIrcInboxMessages(), dispose() }
+{
+  isStreaming: false, messages: [], deliverIrcMessage(), drainPendingIrcInboxMessages(), dispose(),
+  // 下面是「拒绝被查看」的那两个（见 §6.5）：Hub 聚焦路径会读它们，缺了就崩。
+  subscribe(), agent: { getPendingToolResults(), n() },
+}
 ```
 
 **接触面全部集中在 `src/peers.ts`**，omp 升级时只需审这一处。
@@ -132,7 +136,7 @@ QQ 侧斜杠命令（客户端拦截）：`/help`、`/status`、`/peers`、`/ali
 
 超长回复按 `REPLY_BUDGET`（私聊 4 / 群聊 5 条）截断并记 warn。
 
-## 6. 三个「平台/宿主限制 → 设计决定」
+## 6. 五个「平台/宿主限制 → 设计决定」
 
 ### 6.1 单实例锁（多开 omp 会怎样）
 
@@ -193,6 +197,33 @@ e2e 用 `--tools=read` 去掉 `write` 工具来**确定性地**证明这条兜�
 
 回归测试：`test/channel.test.ts`（transport 永不 resolve → 有界失败）、`test/e2e-sdk-guard.ts`（真实 sdk 路径 40s 内无超时帧、状态收敛到「连接失败」、锁被放掉）。
 
+### 6.5 Agent Hub 点 QQ peer：明确拒绝，而不是崩
+
+症状：在 Agent Hub 里点 QQ peer →
+`undefined is not an object (evaluating 'this.ctx.viewSession.agent.getPendingToolResults')`。
+
+原因：Hub 的聚焦路径（`session-focus-controller#attach`）把 `registry.get(id).session` **当真实 `AgentSession`** 用，
+而 peer 的 session 是替身。执行顺序决定了挡在哪：
+
+```
+focusAgent → #attach(target)
+  ├─ ctx.clearTransientSessionUi()
+  ├─ eventController.resetTranscriptAnchors()   ← 这里就会读 viewSession.agent.*
+  │    └─ #seedHeldCompletionsFromPendingResults() → viewSession.agent.getPendingToolResults()  ← 崩在这
+  ├─ target.subscribe(...)                      ← 走到这说明上一关过了
+  ├─ statusLine.setSession(target, id)          ← 状态栏会读一大堆真实成员
+  └─ renderInitialMessages → restorePendingToolResults()
+```
+
+做法：替身在这两处**主动抛可读错误**——`agent.getPendingToolResults()`（HEAD 里叫 `agent.n()`，两个名字都留着）与 `subscribe()`。
+宿主 `#attach` 的 catch 会退回主会话，`input-controller#focusResolvedAgent` 把 message 当状态显示，于是用户看到的是
+「QQ 会话 <id> 是外部渠道端点，不是可查看的 omp 子会话（用 /qq status 看连接状态）」。
+
+不做的事：不去凑齐真实 `AgentSession` 的面。那是一条无底洞（`statusLine.setSession` 会读 context/model/todos/job snapshot…），
+而且凑出来也只是个空壳视图——QQ 的真实对话在主会话里，不在 peer 上。
+
+回归测试：`test/e2e-hub.ts`（真 TUI：双击 ← 开 Hub → 选中 peer → enter），另有 `test/peers.test.ts` 的单测钉住这两个成员。
+
 ## 7. 审批与阻塞（与 QQ 的边界）
 
 | 路径 | 宿主行为 | 出处 |
@@ -207,7 +238,7 @@ e2e 用 `--tools=read` 去掉 `write` 工具来**确定性地**证明这条兜�
 
 `bun test`（86 项）：准入策略、peer 目录（注册/淘汰/别名/持久化自洽）、正文格式化、斜杠命令路由、单实例锁（16 项，含只读 `peekBotLock`）、reply guard（14 项）、状态栏文案（8 项）、配置加载（文件/环境变量优先级）、渠道出网预算（4 项，含「transport 永不 resolve 也不挂死」的回归）。
 
-`bun run e2e` 七段（真实 omp 进程 + 模型，走 `mock` 传输层落盘收发，不需要 QQ 凭据）：
+`bun run e2e` 八段（真实 omp 进程 + 模型，走 `mock` 传输层落盘收发，不需要 QQ 凭据）：
 
 | 脚本 | 断言 |
 |---|---|
@@ -217,6 +248,7 @@ e2e 用 `--tools=read` 去掉 `write` 工具来**确定性地**证明这条兜�
 | `test/e2e-reply-fallback.ts` | 无 `write` 工具时，兜底把该轮正文发给对方 |
 | `test/e2e-tool.ts` | `qq` 工具 `status`/`list` 可用；peer 跨进程从磁盘恢复 |
 | `test/e2e-tui.ts` | **真 TUI**（PTY + `OMP_TUI_DEBUG` 命名管道驱动输入、读绘制窗口）：状态栏四种状态、入站后会话数实时 +1、非持有者被拒、A 断开后 B 靠轮询发现并接手且恢复出 peer 表 |
+| `test/e2e-hub.ts` | **真 TUI 驱动 Agent Hub**（双击 ← 打开 → j 选中 peer → enter）：不出现 `undefined is not an object`，并给出「外部渠道端点、不是可查看的 omp 子会话」的可读说明 |
 | `test/e2e-sdk-guard.ts` | 真实 `websocket` 路径 + 假凭据：40s 内**没有** `handler timed out` / `extension_error` 帧，状态栏从「连接中」收敛到「连接失败」，失败原因进日志，且失败后放掉单实例锁 |
 
 `test/e2e-tui.ts` 用 `QQBOT_STATE_DIR` 指向临时目录，不污染真实 `agentDir`。
@@ -249,5 +281,5 @@ src/tool.ts             qq 工具
 src/lock.ts             单实例锁（acquire / 只读 peek）
 src/transports/sdk.ts   真实 QQ 网关（官方 SDK + 中间件链）
 src/transports/mock.ts  文件落盘传输层（e2e/离线联调）
-test/                   86 项单测 + 七段 e2e（真 TUI + 真实 sdk 路径守卫）
+test/                   87 项单测 + 八段 e2e（真 TUI、Agent Hub、真实 sdk 路径守卫）
 ```

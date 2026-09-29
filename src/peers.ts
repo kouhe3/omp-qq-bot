@@ -25,6 +25,28 @@ export interface PeerSessionAdapter {
 	drainPendingIrcInboxMessages(): never[];
 	/** 显式 kill（proc://）时的收尾：注销 peer。 */
 	dispose(): Promise<void>;
+	/**
+	 * Hub 聚焦入口（`session-focus-controller#attach` 第一件事就是 `target.subscribe()`）。
+	 *
+	 * 这里是**故意抛错**的：替身不是真实 AgentSession，而聚焦路径会一路读
+	 * `statusLine.setSession`、`agent.getPendingToolResults` 等一大票真实成员——
+	 * 放过去就是 `undefined is not an object` 崩溃（用户报过）。抛可读错误让宿主
+	 * 退回主会话并把这句话显示出来（`input-controller#focusResolvedAgent` 的 catch）。
+	 */
+	subscribe(): () => void;
+	/**
+	 * 聚焦路径在 `target.subscribe()` **之前**就会走这段：
+	 * `#attach` → `resetTranscriptAnchors()` → `#seedHeldCompletionsFromPendingResults()`
+	 * → `viewSession.agent.getPendingToolResults()`（event-controller.ts:817）。
+	 * 所以这里也要挡住——两个成员名都留着：HEAD 叫 `n()`，发布的 18.4.x 叫
+	 * `getPendingToolResults()`，只挡一个就会在另一个版本上崩。
+	 */
+	agent: Record<string, () => never>;
+}
+
+/** Hub 聚焦 QQ peer 时的统一说明（替身不是真实 AgentSession，见 PeerSessionAdapter）。 */
+function refusal(peerId: string): Error {
+	return new Error(`QQ 会话 ${peerId} 是外部渠道端点，不是可查看的 omp 子会话（用 /qq status 看连接状态）`);
 }
 
 /** AgentRegistry 的结构子集，便于测试注入假实现。 */
@@ -100,6 +122,17 @@ export class PeerDirectory {
 			drainPendingIrcInboxMessages: () => [],
 			dispose: async () => {
 				this.forget(record.id);
+			},
+			subscribe: () => {
+				throw refusal(record.id);
+			},
+			agent: {
+				getPendingToolResults: () => {
+					throw refusal(record.id);
+				},
+				n: () => {
+					throw refusal(record.id);
+				},
 			},
 		};
 		this.#options.registry.register({

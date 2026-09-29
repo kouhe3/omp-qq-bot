@@ -142,4 +142,20 @@ describe("PeerDirectory", () => {
 		expect(changes).toBe(changesBeforeClear);
 		expect(snapshot.peers.map(peer => peer.targetId).sort()).toEqual(["A", "B"]);
 	});
+
+	test("替身对 Hub 的聚焦路径明确拒绝（不是可查看的 omp 会话）", () => {
+		// 回归：Agent Hub 点 peer 曾崩在 `viewSession.agent.getPendingToolResults`。
+		// 聚焦路径先走 resetTranscriptAnchors → viewSession.agent.*，再走 target.subscribe，
+		// 所以两处都要给出可读错误（方法名因 omp 版本而异，两个都留着）。
+		const { registry, refs } = createFakeRegistry();
+		const peers = new PeerDirectory({ registry, mainAgentId: "Main", send: async () => {}, limit: 10 });
+		const record = peers.ensure(inboundEvent({ targetId: "A1B2C3" }));
+		const session = refs.get(record.id)?.session as {
+			subscribe(): unknown;
+			agent: Record<string, () => unknown>;
+		};
+		expect(() => session.subscribe()).toThrow(/外部渠道端点/);
+		expect(() => session.agent.getPendingToolResults?.()).toThrow(/外部渠道端点/);
+		expect(() => session.agent.n?.()).toThrow(/外部渠道端点/);
+	});
 });
