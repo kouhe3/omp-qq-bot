@@ -1,0 +1,32 @@
+{
+	"name": "tencent-qq-bot",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "QQ Bot 渠道扩展：把 QQ 私聊/群聊作为 IRC 风格 peer 接进 omp",
+	"omp": {
+		"extensions": ["."]
+	},
+	"scripts": {
+		"check": "bun x tsc --noEmit",
+		"test": "bun test",
+		"e2e": "bun run test/e2e-mock.ts && bun run test/e2e-slash.ts && bun run test/e2e-single-instance.ts && bun run test/e2e-reply-fallback.ts && bun run test/e2e-tool.ts && bun run test/e2e-tui.ts && bun run test/e2e-sdk-guard.ts",
+		"e2e:channel": "bun run test/e2e-mock.ts",
+		"e2e:slash": "bun run test/e2e-slash.ts",
+		"e2e:lock": "bun run test/e2e-single-instance.ts",
+		"e2e:fallback": "bun run test/e2e-reply-fallback.ts",
+		"e2e:tool": "bun run test/e2e-tool.ts",
+		"e2e:tui": "bun run test/e2e-tui.ts",
+		"e2e:sdk-guard": "bun run test/e2e-sdk-guard.ts"
+	},
+	"dependencies": {
+		"@tencent-connect/qqbot-nodejs": "^1.0.4"
+	},
+	"devDependencies": {
+		"@oh-my-pi/pi-coding-agent": "18.4.3",
+		"@oh-my-pi/pi-tui": "18.4.3",
+		"@types/bun": "^1.4.2",
+		"@types/node": "^26.6.3",
+		"typescript": "^7.0.2"
+	}
+}

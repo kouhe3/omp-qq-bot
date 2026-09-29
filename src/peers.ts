@@ -1,0 +1,268 @@
+/**
+ * QQ 会话在 omp AgentRegistry 里的 peer 替身。
+ *
+ * 设计要点（见 README「为什么是鸭子类型」）：
+ * - 每个 QQ 会话（私聊对象 / 群）注册一个 `kind: "sub"`、`status: "idle"` 的 ref，
+ *   于是它出现在模型可见的 `history://` / `proc://` roster 里，模型可以
+ *   `write agent://<id>` 直接回话（宿主 IrcBus 会调用 ref.session.deliverIrcMessage）。
+ * - `deliverIrcMessage` 是唯一真实入口：收到内容就发到 QQ，并回 "injected"。
+ * - 系统对 ref.session 的其它访问要么可选链，要么被 `status === "running"` 挡住，
+ *   idle + 下面这个替身面足够（README 列了逐个调用点）。
+ */
+import type { AgentRegistry } from "@oh-my-pi/pi-coding-agent";
+import { defaultDisplayName, encodePeerId } from "./peer-id";
+import type { InboundEvent, PeerScope } from "./types";
+
+/** 宿主对 peer 会话替身实际会触碰的面。 */
+export interface PeerSessionAdapter {
+	/** 宿主用它判断 peer 是否在跑（`AgentRegistry.isRunning`）——QQ peer 恒为 false。 */
+	readonly isStreaming: false;
+	/** `history://<id>` 读 transcript 时取它。 */
+	readonly messages: readonly unknown[];
+	/** IrcBus 出站投递入口。 */
+	deliverIrcMessage(message: { from: string; to: string; body: string }): Promise<"injected">;
+	/** `wait`/`inbox` 的缓冲区；QQ 消息直接进上下文，不留缓冲。 */
+	drainPendingIrcInboxMessages(): never[];
+	/** 显式 kill（proc://）时的收尾：注销 peer。 */
+	dispose(): Promise<void>;
+}
+
+/** AgentRegistry 的结构子集，便于测试注入假实现。 */
+export interface PeerRegistry {
+	get(id: string): { id: string; displayName?: string; status?: string; session?: unknown } | undefined;
+	register(input: {
+		id: string;
+		displayName: string;
+		kind: "sub";
+		parentId?: string;
+		status?: "idle";
+		session: unknown;
+		sessionFile?: string | null;
+		activity?: string;
+		createdAt?: number;
+		lastActivity?: number;
+	}): unknown;
+	unregister(id: string, expected?: unknown): boolean;
+}
+
+/** 真实 AgentRegistry 满足上面的结构（构造处一次带注释的断言）。 */
+export type RealPeerRegistry = AgentRegistry;
+
+export interface PeerRecord {
+	id: string;
+	scope: PeerScope;
+	/** QQ openid（原始大小写）。 */
+	targetId: string;
+	displayName: string;
+	/** 用户/模型设置的别名，覆盖 displayName 显示。 */
+	alias?: string;
+	/** epoch ms，最后一次收发。 */
+	lastSeen: number;
+	/** 最近一条入站消息 id：出站时用它走 QQ 被动回复窗口。 */
+	lastMsgId?: string;
+}
+
+export interface PeerDirectoryOptions {
+	registry: PeerRegistry;
+	/** 主 agent id（peer 的 parentId）。 */
+	mainAgentId: string;
+	/** 出站投递实现：把 IRC 正文发到 QQ。 */
+	send: (peer: PeerRecord, text: string) => Promise<void>;
+	/** peer 上限，超出按 lastSeen 淘汰。 */
+	limit: number;
+	/** 目录变化（新增/淘汰/别名）时回调，用于持久化。 */
+	onChange?: () => void;
+	now?: () => number;
+}
+
+export class PeerDirectory {
+	readonly #options: PeerDirectoryOptions;
+	readonly #peers = new Map<string, PeerRecord>();
+
+	constructor(options: PeerDirectoryOptions) {
+		this.#options = options;
+	}
+
+	#now(): number {
+		return this.#options.now?.() ?? Date.now();
+	}
+
+	#register(record: PeerRecord): void {
+		const adapter: PeerSessionAdapter = {
+			isStreaming: false,
+			messages: [],
+			deliverIrcMessage: async message => {
+				// 宿主 IrcBus 已 await 这里：抛错会变成 "Failed: … <error>" 回执。
+				await this.#options.send(record, message.body);
+				record.lastSeen = this.#now();
+				return "injected";
+			},
+			drainPendingIrcInboxMessages: () => [],
+			dispose: async () => {
+				this.forget(record.id);
+			},
+		};
+		this.#options.registry.register({
+			id: record.id,
+			displayName: record.alias ?? record.displayName,
+			kind: "sub",
+			parentId: this.#options.mainAgentId,
+			status: "idle",
+			// 鸭子类型：宿主只按 PeerSessionAdapter 的面使用这个替身（PeerRegistry 的
+			// session 字段声明为 unknown，因此这里不需要断言）。
+			session: adapter,
+			sessionFile: null,
+			activity: record.scope === "c2c" ? "QQ 私聊渠道" : "QQ 群渠道",
+			createdAt: record.lastSeen,
+			lastActivity: record.lastSeen,
+		});
+	}
+
+	/** 入站消息带来的会话：不存在就注册成 peer，存在就刷新活跃时间。 */
+	ensure(event: Pick<InboundEvent, "scope" | "targetId" | "messageId" | "timestamp">): PeerRecord {
+		const id = encodePeerId(event.scope, event.targetId);
+		const existing = this.#peers.get(id);
+		if (existing) {
+			existing.targetId = event.targetId;
+			existing.lastSeen = event.timestamp;
+			existing.lastMsgId = event.messageId;
+			this.#evictOverflow(existing);
+			this.#changed();
+			return existing;
+		}
+		const record: PeerRecord = {
+			id,
+			scope: event.scope,
+			targetId: event.targetId,
+			displayName: defaultDisplayName(event.scope, event.targetId),
+			lastSeen: event.timestamp,
+			lastMsgId: event.messageId,
+		};
+		this.#peers.set(id, record);
+		this.#register(record);
+		this.#evictOverflow(record);
+		this.#changed();
+		return record;
+	}
+
+	/** 持久化恢复/测试注入：直接登记一条已知 peer。 */
+	remember(record: PeerRecord): void {
+		if (this.#peers.has(record.id)) return;
+		this.#peers.set(record.id, record);
+		this.#register(record);
+		this.#evictOverflow(record);
+	}
+
+	#evictOverflow(keep: PeerRecord): void {
+		const limit = Math.max(1, this.#options.limit);
+		if (this.#peers.size <= limit) return;
+		const victims = [...this.#peers.values()]
+			.filter(peer => peer.id !== keep.id)
+			.sort((a, b) => a.lastSeen - b.lastSeen)
+			.slice(0, this.#peers.size - limit);
+		for (const victim of victims) this.forget(victim.id, false);
+	}
+
+	/** 注销并移除一个 peer；`notify=false` 用于批量清理。 */
+	forget(id: string, notify = true): boolean {
+		if (!this.#peers.delete(id)) return false;
+		this.#options.registry.unregister(id);
+		if (notify) this.#changed();
+		return true;
+	}
+
+	#changed(): void {
+		this.#options.onChange?.();
+	}
+
+	/** 刷新活跃时间与最近入站消息 id（出站回复用）。 */
+	touch(id: string, messageId?: string): void {
+		const record = this.#peers.get(id);
+		if (!record) return;
+		record.lastSeen = this.#now();
+		if (messageId) record.lastMsgId = messageId;
+		this.#changed();
+	}
+
+	get(id: string): PeerRecord | undefined {
+		return this.#peers.get(id);
+	}
+
+	/**
+	 * 模型/用户给的引用 → peer：支持 peer id、别名、显示名、原始 openid，
+	 * 全部大小写不敏感。
+	 */
+	resolve(reference: string): PeerRecord | undefined {
+		const needle = reference.trim().toLowerCase();
+		if (!needle) return undefined;
+		for (const record of this.#peers.values()) {
+			if (record.id === needle || record.targetId.toLowerCase() === needle) return record;
+			if (record.alias?.toLowerCase() === needle || record.displayName.toLowerCase() === needle) return record;
+		}
+		return undefined;
+	}
+
+	alias(id: string, name: string): boolean {
+		const record = this.#peers.get(id);
+		if (!record) return false;
+		record.alias = name.trim() || undefined;
+		this.#options.registry.unregister(id);
+		this.#register(record);
+		this.#changed();
+		return true;
+	}
+
+	list(): PeerRecord[] {
+		return [...this.#peers.values()].sort((a, b) => b.lastSeen - a.lastSeen);
+	}
+
+	/**
+	 * 全部注销（shutdown / restart 用），不触发 onChange：注销会把 peer 从
+	 * registry 摘掉，但持久化快照应当保留它们——调用方先 `serialize()` 再
+	 * `clear()`，否则最后一次落盘会写成空表。
+	 */
+	clear(): void {
+		for (const id of [...this.#peers.keys()]) this.forget(id, false);
+	}
+
+	/** 持久化快照：按最近活跃排序并裁剪到上限。 */
+	serialize(): { version: 1; peers: PeerRecord[] } {
+		return { version: 1, peers: this.list().slice(0, Math.max(1, this.#options.limit)) };
+	}
+
+	/** 读取持久化快照；字段缺失/类型不符的条目直接丢弃。 */
+	restore(data: unknown): number {
+		if (!data || typeof data !== "object" || !("peers" in data)) return 0;
+		const peers = data.peers;
+		if (!Array.isArray(peers)) return 0;
+		let restored = 0;
+		for (const entry of peers) {
+			const record = readPersistedPeer(entry, this.#now());
+			if (!record) continue;
+			this.remember(record);
+			restored += 1;
+		}
+		return restored;
+	}
+}
+
+/** 持久化条目 → PeerRecord；任何字段不符就整条丢弃（openid 丢了也没法回消息）。 */
+function readPersistedPeer(entry: unknown, now: number): PeerRecord | undefined {
+	if (!entry || typeof entry !== "object") return undefined;
+	if (!("id" in entry) || typeof entry.id !== "string") return undefined;
+	if (!("targetId" in entry) || typeof entry.targetId !== "string") return undefined;
+	if (!("scope" in entry) || (entry.scope !== "c2c" && entry.scope !== "group")) return undefined;
+	// id 必须与 targetId/scope 自洽，否则回消息会打到错的会话。
+	if (encodePeerId(entry.scope, entry.targetId) !== entry.id) return undefined;
+	const displayName = "displayName" in entry && typeof entry.displayName === "string" ? entry.displayName : undefined;
+	const alias = "alias" in entry && typeof entry.alias === "string" ? entry.alias : undefined;
+	const lastSeen = "lastSeen" in entry && typeof entry.lastSeen === "number" ? entry.lastSeen : now;
+	return {
+		id: entry.id,
+		scope: entry.scope,
+		targetId: entry.targetId,
+		displayName: displayName ?? defaultDisplayName(entry.scope, entry.targetId),
+		alias,
+		lastSeen,
+	};
+}

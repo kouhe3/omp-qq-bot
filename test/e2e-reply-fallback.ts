@@ -1,0 +1,194 @@
+/**
+ * 兜底 e2e：模型「以为自己回了」时，把这一轮的正文真正发出去。
+ *
+ * 关键设计：这一跑用 `--tools=read` **去掉 write 工具**，模型无法走 IRC peer
+ * 通道，只会在回答里说话；`QQBOT_REPLY_FALLBACK=relay` 应当在本轮结束时把那段
+ * 正文发给 QQ。于是这个断言是确定性的，不依赖模型"愿不愿意调工具"。
+ *
+ * 运行：bun run test/e2e-reply-fallback.ts
+ */
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const PEER_TARGET = "AABBCCDDEEFF0011";
+const PEER_ID = `qq-c2c-${PEER_TARGET.toLowerCase()}`;
+const INBOUND_MSG_ID = "e2e-fallback-1";
+
+const stamp = `${Date.now()}`;
+const root = path.join(os.tmpdir(), `qqbot-e2e-fallback-${stamp}`);
+const mockDir = path.join(root, "mock");
+const stateDir = path.join(root, "state");
+const cwd = path.join(root, "cwd");
+const inboxDir = path.join(mockDir, "inbox");
+mkdirSync(inboxDir, { recursive: true });
+mkdirSync(cwd, { recursive: true });
+writeFileSync(
+	path.join(inboxDir, "001.json"),
+	JSON.stringify(
+		{
+			scope: "c2c",
+			targetId: PEER_TARGET,
+			senderId: PEER_TARGET,
+			content: "ping from fallback e2e（请回一句 pong）",
+			messageId: INBOUND_MSG_ID,
+			timestamp: Date.now(),
+		},
+		null,
+		"\t",
+	),
+	"utf8",
+);
+
+const failures: string[] = [];
+const check = (ok: boolean, description: string, detail = ""): void => {
+	console.log(`${ok ? "PASS" : "FAIL"} ${description}${detail ? ` — ${detail}` : ""}`);
+	if (!ok) failures.push(description);
+};
+
+console.log(`e2e(fallback) 目录：${root}`);
+const startedAt = Date.now();
+const proc = Bun.spawn(["omp", "--mode", "rpc", "--auto-approve", "--tools=read"], {
+	cwd,
+	env: {
+		...process.env,
+		QQBOT_TRANSPORT: "mock",
+		QQBOT_MOCK_DIR: mockDir,
+		QQBOT_STATE_DIR: stateDir,
+		QQBOT_REPLY_FALLBACK: "relay",
+	},
+	stdin: "pipe",
+	stdout: "pipe",
+	stderr: "pipe",
+});
+
+const eventTypes: string[] = [];
+const decoder = new TextDecoder();
+let buffer = "";
+const outboxPath = path.join(mockDir, "outbox.jsonl");
+let sawAgentEnd = false;
+const deadline = Date.now() + 150_000;
+// 模型卡住时不能把测试套挂死：到点杀进程，断言以失败收场。
+const killer = setTimeout(() => {
+	console.log("超时：杀掉 omp");
+	proc.kill();
+}, 150_000);
+outer: for await (const chunk of proc.stdout) {
+	buffer += decoder.decode(chunk as Uint8Array, { stream: true });
+	const lines = buffer.split("\n");
+	buffer = lines.pop() ?? "";
+	for (const line of lines) {
+		if (!line.includes('"type"')) continue;
+		try {
+			const frame = JSON.parse(line) as { type?: unknown };
+			if (typeof frame.type === "string") eventTypes.push(frame.type);
+			if (frame.type === "agent_end") sawAgentEnd = true;
+		} catch {
+			// 非 JSON 帧忽略
+		}
+	}
+	// agent_end 之后兜底还会跑一下，多等一会儿让 outbox 落地。
+	if (sawAgentEnd && Date.now() > deadline - 145_000) break outer;
+	if (Date.now() > deadline) break;
+}
+clearTimeout(killer);
+check(sawAgentEnd, "模型轮次结束（RPC agent_end）", eventTypes.slice(-5).join(","));
+
+let replies: OutboxRecord[] = [];
+const replyDeadline = Date.now() + 20_000;
+while (Date.now() < replyDeadline) {
+	replies = parseOutbox(readOutbox(outboxPath)).filter(record => record.op === "text");
+	if (replies.length > 0) break;
+	await Bun.sleep(300);
+}
+
+await proc.stdin.end();
+await Promise.race([proc.exited, Bun.sleep(10_000).then(() => proc.kill())]);
+await new Response(proc.stderr).text().catch(() => "");
+
+check(replies.length > 0, "兜底把本轮正文发给了对方（没有 write 工具）", JSON.stringify(replies));
+check((replies[0]?.text ?? "").trim().length > 0, "兜底正文非空", replies[0]?.text ?? "");
+check(replies[0]?.msgId === INBOUND_MSG_ID, "兜底消息带被动回复 msg_id", replies[0]?.msgId ?? "");
+
+const transcript = findTranscript(path.join(os.homedir(), ".omp", "agent", "sessions"), startedAt, `qqbot-e2e-fallback-${stamp}`);
+check(transcript !== undefined, "找到本次运行的会话转录");
+if (transcript) {
+	const text = readFileSync(transcript, "utf8");
+	// irc 卡片里本来就写着 agent://<peer>，所以要查的是「有没有真的调用 write 工具」。
+	check(!text.includes('"name":"write"'), "本轮没有 write 工具调用（确认是兜底发的）");
+	const snippet = (replies[0]?.text ?? "").trim().slice(0, 12);
+	check(snippet.length > 0 && text.includes(snippet), "出站正文来自模型这一轮的输出", snippet);
+	check(text.includes(PEER_ID), `转录里有 peer id ${PEER_ID}`);
+}
+
+console.log(failures.length === 0 ? "\nE2E(fallback) PASS" : `\nE2E(fallback) FAIL（${failures.length}）：${failures.join(" / ")}`);
+process.exit(failures.length === 0 ? 0 : 1);
+
+function readOutbox(file: string): string {
+	try {
+		return readFileSync(file, "utf8");
+	} catch {
+		return "";
+	}
+}
+
+interface OutboxRecord {
+	op: string;
+	targetId?: string;
+	text?: string;
+	msgId?: string;
+}
+
+/** outbox.jsonl 是 mock 传输层写的出站流水，逐行做运行时收窄。 */
+function parseOutbox(raw: string): OutboxRecord[] {
+	const out: OutboxRecord[] = [];
+	for (const line of raw.split("\n")) {
+		if (!line.trim()) continue;
+		let value: unknown;
+		try {
+			value = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (!value || typeof value !== "object" || !("op" in value) || typeof value.op !== "string") continue;
+		const record: OutboxRecord = { op: value.op };
+		if ("targetId" in value && typeof value.targetId === "string") record.targetId = value.targetId;
+		if ("text" in value && typeof value.text === "string") record.text = value.text;
+		if ("msgId" in value && typeof value.msgId === "string") record.msgId = value.msgId;
+		out.push(record);
+	}
+	return out;
+}
+
+/** 会话目录按 cwd slug 命名，slug 含本次运行的唯一 stamp。 */
+function findTranscript(dir: string, since: number, marker: string): string | undefined {
+	let newest: { file: string; mtime: number } | undefined;
+	let entries: string[];
+	try {
+		entries = readdirSync(dir);
+	} catch {
+		return undefined;
+	}
+	for (const entry of entries) {
+		if (!entry.includes(marker)) continue;
+		const sessionDir = path.join(dir, entry);
+		let files: string[];
+		try {
+			files = readdirSync(sessionDir);
+		} catch {
+			continue;
+		}
+		for (const file of files) {
+			if (!file.endsWith(".jsonl")) continue;
+			const full = path.join(sessionDir, file);
+			try {
+				const info = statSync(full);
+				if (info.mtimeMs < since) continue;
+				if (!newest || info.mtimeMs > newest.mtime) newest = { file: full, mtime: info.mtimeMs };
+			} catch {
+				// 竞态：跳过
+			}
+		}
+	}
+	return newest?.file;
+}
