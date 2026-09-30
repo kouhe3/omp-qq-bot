@@ -35,6 +35,21 @@ describe("PeerTranscripts", () => {
 		expect(second.message.role).toBe("assistant");
 	});
 
+	test("assistant 条目的 usage 写全（含 cost）：缺失或缺 cost 都会让宿主转录视图抛错", async () => {
+		const store = transcripts();
+		store.record(PEER, { role: "assistant", text: "回出去的正文" });
+
+		const line = (await Bun.file(store.pathFor(PEER)).text()).trim().split("\n")[1] ?? "";
+		const entry = JSON.parse(line);
+		// 实测两种崩溃：省略 usage → Hub 视图读 `message.usage.cacheRead`
+		// （chat-transcript-builder.ts:428）；usage 缺 cost → 读 `usage.cost.total`
+		// （usage-row.ts:74）。渠道转录只能写「零成本 + 全字段」这一种形状。
+		expect(entry.message.usage.cost.total).toBe(0);
+		expect(typeof entry.message.usage.input).toBe("number");
+		expect(typeof entry.message.usage.totalTokens).toBe("number");
+		expect(entry.message.stopReason).toBe("stop");
+	});
+
 	test("进程重启后不再重复写 header（header 判定看文件状态，不看内存）", async () => {
 		const store = transcripts();
 		store.record(PEER, { role: "user", text: "第一个进程" });

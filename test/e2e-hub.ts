@@ -11,9 +11,11 @@
  *   1. 双击 ← 打开 Hub，列表里有 peer 行；
  *   2. enter 打开它：不出现 JSC 崩溃；
  *   3. 长消息（> MAX_BODY_CHARS）在**卡片里被截断、在转录里完整**；
- *   4. 本版 omp 的 ⏎ 是聚焦实时会话 → 给出可读拒绝（不是 JSC 崩）；转录视图一旦改由 ⏎ 打开就能直接渲染该文件。
+ *   4. enter 的落点按宿主能力断言：支持「转录端点」（`transcriptOnly`）的宿主打开转录视图并渲染出长消息结尾；
+ *      18.4.x 落到聚焦路径 → 给出可读拒绝（不是 JSC 崩）。
  *
  * 运行：bun run test/e2e-hub.ts
+ * 跑源码 checkout 的宿主（验证「转录端点」支持）：QQBOT_E2E_OMP=C:/tmp/oh-my-pi/packages/coding-agent/src/cli.ts
  */
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
@@ -37,8 +39,12 @@ mkdirSync(path.join(mockDir, "inbox"), { recursive: true });
 mkdirSync(stateDir, { recursive: true });
 console.log(`e2e(hub) 目录：${root}`);
 
+// 默认跑装好的 omp；`.ts` 覆盖值走 bun（源码 checkout，便于验证宿主侧改动）。
+const ompOverride = process.env.QQBOT_E2E_OMP;
+const ompCommand = ompOverride ? (ompOverride.endsWith(".ts") ? [process.execPath, ompOverride] : [ompOverride]) : ["omp"];
+console.log(`e2e(hub) 宿主：${ompCommand.join(" ")}`);
 const pipe = `\\\\.\\pipe\\qqbot-e2e-hub-${Date.now()}`;
-const proc = Bun.spawn(["omp"], {
+const proc = Bun.spawn(ompCommand, {
 	cwd: root,
 	env: { ...process.env, OMP_TUI_DEBUG: pipe, QQBOT_TRANSPORT: "mock", QQBOT_MOCK_DIR: mockDir, QQBOT_STATE_DIR: stateDir },
 	terminal: { cols: 130, rows: 45, data() {} },
@@ -130,10 +136,16 @@ await Bun.sleep(600);
 await openHub();
 const after = await openSelectedPeer();
 check(!after.includes("undefined is not an object"), "点 peer 不再触发 JSC 崩溃");
+check(!after.includes("cost.total"), "点 peer 时转录渲染没有抛错（usage 形状见 README §6.5）");
+// 宿主能力探测：支持「转录端点」的宿主直接开转录视图，未支持的（18.4.x）落到聚焦路径的拒绝。
+const refusedEnter = after.includes("外部渠道端点");
+const viewerTitle = new RegExp(`Agent Hub\\s*·\\s*${PEER_ID}`);
 check(
-	after.includes("外部渠道端点"),
-	"enter = 聚焦实时会话（本版 omp）：给出可读拒绝，而不是崩",
-	after.split("\n").find(line => line.includes("外部渠道端点"))?.trim().slice(0, 120) ?? "(未出现)",
+	refusedEnter || viewerTitle.test(after),
+	refusedEnter
+		? "宿主未支持 transcriptOnly（18.4.x）：⏎ 给出可读拒绝，而不是崩"
+		: "宿主支持 transcriptOnly：⏎ 打开 peer 的转录视图",
+	(after.split("\n").find(line => line.includes("外部渠道端点") || viewerTitle.test(line)) ?? "(未出现)").trim().slice(0, 120),
 );
 await keys("escape");
 await Bun.sleep(600);
@@ -166,6 +178,27 @@ check(
 	"转录里有那条消息的结尾（没有在 8000 处被截断）",
 	`转录长度=${transcriptText.length}`,
 );
+
+// ③b 宿主支持「转录端点」时：⏎ 要真的把这份文件渲染出来（含卡片里看不到的结尾）。
+if (refusedEnter) {
+	console.log("SKIP Hub ⏎ 转录视图断言：本版 omp 未支持 transcriptOnly（见 README §6.5）");
+} else {
+	await openHub();
+	await openSelectedPeer();
+	let viewerFrame = (await frame()).join("\n");
+	for (let i = 0; i < 12 && !viewerFrame.includes(MESSAGE_TAIL); i++) {
+		await Bun.sleep(500);
+		viewerFrame = (await frame()).join("\n");
+	}
+	check(!viewerFrame.includes("cost.total"), "Hub 转录视图渲染没有抛错（usage 形状见 README §6.5）");
+	check(
+		viewerFrame.includes(MESSAGE_TAIL),
+		"Hub ⏎ 的转录视图里能看到那条长消息的结尾",
+		viewerFrame.split("\n").find(line => line.includes(MESSAGE_TAIL))?.trim().slice(0, 80) ?? "(未出现)",
+	);
+	await keys("escape");
+	await Bun.sleep(600);
+}
 
 // ④ 人要看**完整**消息的直接入口：/qq log（卡片正文有 8000 字符上限，转录没有）。
 await req({ op: "paste", text: `/qq log ${PEER_ID}` });

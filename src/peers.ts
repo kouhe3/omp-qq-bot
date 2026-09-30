@@ -60,6 +60,13 @@ export interface PeerRegistry {
 		status?: "idle";
 		session: unknown;
 		sessionFile?: string | null;
+		/**
+		 * 声明「这是外部渠道端点，无可聚焦的实时会话」（见 README §6.5）。
+		 * omp ≤18.4.4 的 `AgentRegistry.register` 逐字段拷贝，认不得这个键 → 直接丢弃，
+		 * 所以在旧宿主上无副作用；支持它的宿主会把 Hub 的 `⏎` 走转录视图而不是
+		 * `focusAgentSession`。
+		 */
+		transcriptOnly?: boolean;
 		activity?: string;
 		createdAt?: number;
 		lastActivity?: number;
@@ -161,6 +168,9 @@ export class PeerDirectory {
 			// session 字段声明为 unknown，因此这里不需要断言）。
 			session: adapter,
 			sessionFile: this.#options.transcriptPath?.(record.id) ?? null,
+			// 替身只是出站投递端点：Hub 里 `⏎` 应当打开 sessionFile 转录视图，
+			// 而不是把替身当实时会话去 attach（那必然抛 refusal，见 PeerSessionAdapter）。
+			transcriptOnly: true,
 			activity: record.scope === "c2c" ? "QQ 私聊渠道" : "QQ 群渠道",
 			createdAt: record.lastSeen,
 			lastActivity: record.lastSeen,

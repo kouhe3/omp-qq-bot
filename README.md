@@ -126,7 +126,8 @@ write  path: "agent://qq-c2c-a1b2c3d4e5f6a7b8"  content: "收到"
 |---|---|---|
 | `/qq log <peer> [条数]` | 人（TUI） | 打印最近 N 条转录（含头部：完整转录文件路径；单条 >2000 字符按条截断并提示看文件） |
 | `qq log`（工具动作） | 模型 | 同一份渲染（`formatTranscriptDigest`），条数参数 `limit` |
-| Agent Hub → 选中该 peer → `⏎` | 人（TUI） | 18.4.x 的 `⏎` 是**聚焦实时会话**（peer 没有实时会话 → 明确拒绝）；更新的 omp 里该键是转录视图，会直接渲染这个文件 |
+| Agent Hub → 选中该 peer → `⏎` | 人（TUI） | `⏎` 的标签是 `Open transcript`，但实现在 advisor/aborted/collab 之外一律走 `focusAgentSession` → peer 得到明确拒绝（§6.5）。宿主支持「转录端点」（扩展已声明 `transcriptOnly`）后这个键才会渲染该文件 |
+| `omp render <转录文件> --plain` | 人（终端） | **今天就能看**：把 peer 的 jsonl 丢进宿主自己的转录渲染管线（`omp render`，同一套组件） |
 | ~~`read history://<peer-id>`~~ | 模型 | **实测无效**：宿主的 resolve 先取 `ref.session.messages`（替身是空数组），文件分支根本走不到 → 只回一行标题。别再教模型用这条 |
 
 转录文件（`<QQBOT_STATE_DIR>/qqbot-transcripts/<peer-id>.jsonl`，宿主会话 jsonl 格式）：
@@ -240,10 +241,25 @@ focusAgent → #attach(target)
 不做的事：不去凑齐真实 `AgentSession` 的面。那是一条无底洞（`statusLine.setSession` 会读 context/model/todos/job snapshot…），
 而且凑出来也只是个空壳视图——QQ 的真实对话在主会话里，不在 peer 上。
 
-回归测试：`test/e2e-hub.ts`（真 TUI：双击 ← 开 Hub → 选中 peer → enter → 断言可读拒绝、无 JSC 崩溃、`/qq log` 能打出完整原文），另有 `test/peers.test.ts` 的单测钉住这两个成员。
+回归测试：`test/e2e-hub.ts`（真 TUI：双击 ← 开 Hub → 选中 peer → enter → 支持 `transcriptOnly` 的宿主断言转录视图渲染，18.4.x 断言可读拒绝；两版都断言无 JSC 崩溃、`/qq log` 能打出完整原文），另有 `test/peers.test.ts` 的单测钉住替身这两个成员。
 
-**版本差异（实测）**：repo HEAD 的 Hub 把 agents 页 `⏎` 映射成转录视图（`enter:transcript`），而 18.4.x 的 `⏎` 是 `focusAgentSession`（提示行写的是 `⏎/click:open`）——所以本版点 peer 只能得到拒绝。
-peer 仍然挂了 `sessionFile`（每个 peer 一份 jsonl 转录，见 §4「看完整消息」）：一旦 `⏎` 走转录视图，这个文件会直接被渲染出来，不需要再改代码。
+**为什么进不去转录视图（源码定位，18.4.3 / 18.4.4 / repo HEAD 一致）**：Hub 的 `#activateAgent` 只在
+`kind === "advisor" || status === "aborted" || collab guest || 无 focusAgent` 时走 `openChat(id)`（即 `AgentTranscriptViewer`）；
+peer 是 `kind: "sub"` + `status: "idle"`，于是走 `focusAgentSession` → `ensureLive` 里
+`if (ref.session) return ref.session` 把替身原样交出去 → `#attach` 撞上 refusal。也就是说：
+**转录视图本身存在、也读 `ref.sessionFile`（peer 已经挂了这个路径），缺的只是「⏎ 该不该走它」的判断。**
+
+宿主需要的唯一扩展点（→ 本仓库已备好 feature issue 草稿，见 `tasks/`）：让 ref 能声明「我是转录端点，没有可聚焦的实时会话」。扩展这边已经按
+`transcriptOnly: true` 注册（`src/peers.ts`）——18.4.4 的 `AgentRegistry.register` 逐字段拷贝，认不得这个键就丢弃，
+所以旧宿主上无副作用；支持它的宿主上，Hub `⏎` 会直接渲染 `sessionFile`（真 TUI 验过：8300+ 字符那条消息的结尾在视图里可见）。
+
+顺带一个**必须**的格式要求（实测，两种崩溃）：宿主转录渲染管线（`omp render` 与 Hub 转录视图共用
+`ChatTranscriptBuilder`）对 assistant 条目的 `usage` 形状很挑——
+**① 省略 `usage`**：Hub 视图在 `chat-transcript-builder.ts:428` 读 `message.usage.cacheRead` 抛错
+（`omp render` 因为消息先被归一化而侥幸能跑，两条路行为不一致）；
+**② `usage` 存在但缺 `cost`**：两条路都在 `usage-row.ts:74` 读 `usage.cost.total` 抛
+`TypeError: undefined is not an object`，视图整个起不来。
+所以 `src/transcript.ts` 写 assistant 条目时带一份**零成本且字段全**的 `usage`（渠道正文没有 token 计费口径）。
 
 ## 7. 审批与阻塞（与 QQ 的边界）
 
@@ -269,7 +285,7 @@ peer 仍然挂了 `sessionFile`（每个 peer 一份 jsonl 转录，见 §4「�
 | `test/e2e-reply-fallback.ts` | 无 `write` 工具时，兜底把该轮正文发给对方 |
 | `test/e2e-tool.ts` | `qq` 工具 `status`/`list`/`log` 可用；peer 跨进程从磁盘恢复；`log` 返回转录原文 |
 | `test/e2e-tui.ts` | **真 TUI**（PTY + `OMP_TUI_DEBUG` 命名管道驱动输入、读绘制窗口）：状态栏四种状态、入站后会话数实时 +1、非持有者被拒、A 断开后 B 靠轮询发现并接手且恢复出 peer 表 |
-| `test/e2e-hub.ts` | **真 TUI 驱动 Agent Hub**（10 断言）：双击 ← 打开 → 选中 peer → enter 得到可读拒绝（无 JSC 崩）；8300+ 字符长消息在**卡片被截断、转录完整**；`/qq log`、`/qq help`、`/qq list` 的真实输出 |
+| `test/e2e-hub.ts` | **真 TUI 驱动 Agent Hub**（13 断言）：双击 ← 打开 → 选中 peer → enter（宿主支持 `transcriptOnly` 时断言**转录视图渲染出那条 8300+ 字符消息的结尾**；18.4.x 上断言可读拒绝且 SKIP 该条）；`/qq log`、`/qq help`、`/qq list` 的真实输出。`QQBOT_E2E_OMP=<cli.ts>` 可指向源码 checkout 的宿主 |
 | `test/e2e-sdk-guard.ts` | 真实 `websocket` 路径 + 假凭据：40s 内**没有** `handler timed out` / `extension_error` 帧，状态栏从「连接中」收敛到「连接失败」，失败原因进日志，且失败后放掉单实例锁 |
 
 `test/e2e-tui.ts` 用 `QQBOT_STATE_DIR` 指向临时目录，不污染真实 `agentDir`。

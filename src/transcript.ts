@@ -100,7 +100,29 @@ export class PeerTranscripts {
 			const message =
 				entry.role === "user"
 					? { role: "user", content: [{ type: "text", text }], attribution: "user", timestamp: ts }
-					: { role: "assistant", content: [{ type: "text", text }], model: "qq", provider: "qq", timestamp: ts };
+					: {
+							role: "assistant",
+							content: [{ type: "text", text }],
+							model: "qq",
+							provider: "qq",
+							// usage 必须**写全**（含 cost）：宿主转录渲染管线（`omp render` 与 Agent Hub 的
+							// fullscreen 转录视图共用 ChatTranscriptBuilder）不兼容别的形状——实测
+							// ① 省略 usage → Hub 视图在 chat-transcript-builder.ts:428 读
+							//    `message.usage.cacheRead` 抛错（`omp render` 因消息被归一化而侥幸能跑）；
+							// ② usage 存在但缺 cost → 两条路都在 usage-row.ts:74 读 `usage.cost.total`
+							//    抛 `TypeError: undefined is not an object`，视图起不来。
+							// 渠道正文没有 token 计费口径，所以写零成本 usage。
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "stop",
+							timestamp: ts,
+						};
 			appendFileSync(
 				file,
 				`${JSON.stringify({ type: "message", id, parentId, timestamp: new Date(ts).toISOString(), message })}\n`,
