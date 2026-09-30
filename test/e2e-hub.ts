@@ -1,25 +1,29 @@
 /**
- * Agent Hub e2e：点 QQ peer 不能崩。
+ * Agent Hub e2e：点 QQ peer 不能崩，且能看到**完整**消息。
  *
- * 症状（用户报的）：在 Agent Hub 里点 peer →
- *   `undefined is not an object (evaluating 'this.ctx.viewSession.agent.getPendingToolResults')`
- * 根因：peer 的 session 是**替身**（只为 host 的 IrcBus 出站用），而 Hub 的聚焦路径
- * （`session-focus-controller#attach`）把 `registry.get(id).session` 当真实 AgentSession
- * 用：`target.subscribe()`、`statusLine.setSession()`、`agent.getPendingToolResults()`…
+ * 用户报过两件事：
+ *   1. 在 Hub 里点 peer → `undefined is not an object (evaluating
+ *      'this.ctx.viewSession.agent.getPendingToolResults')`（替身被当真实 AgentSession）；
+ *   2. 主会话的 irc 卡片正文有上限（`inbound-text.ts` 的 MAX_BODY_CHARS →「内容过长已截断」），
+ *      长消息看不全。
  *
  * 断言：
- *   1. 双击 ← 能打开 Hub，且列表里有 peer 行；
- *   2. 点它之后**不出现** JSC 崩溃文本；
- *   3. 页面回到主会话并给出可读说明（peer 是外部渠道端点，不是可查看的 omp 子会话）。
+ *   1. 双击 ← 打开 Hub，列表里有 peer 行；
+ *   2. enter 打开它：不出现 JSC 崩溃；
+ *   3. 长消息（> MAX_BODY_CHARS）在**卡片里被截断、在转录里完整**；
+ *   4. 本版 omp 的 ⏎ 是聚焦实时会话 → 给出可读拒绝（不是 JSC 崩）；转录视图一旦改由 ⏎ 打开就能直接渲染该文件。
  *
  * 运行：bun run test/e2e-hub.ts
  */
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
 const PEER_ID = "qq-c2c-a1b2c3d4e5f6a7b8";
+const MESSAGE_TAIL = "hub-transcript-marker-こんにちは-018f";
+// 比入站卡片正文上限（inbound-text.ts 的 MAX_BODY_CHARS = 8000）更长：只有真读转录才能看全。
+const MESSAGE = `${"长".repeat(8_300)}${MESSAGE_TAIL}`;
 const failures: string[] = [];
 const check = (ok: boolean, description: string, detail = ""): void => {
 	console.log(`${ok ? "PASS" : "FAIL"} ${description}${detail ? ` — ${detail}` : ""}`);
@@ -78,53 +82,127 @@ const req = (payload: Record<string, unknown>) =>
 const frame = async (): Promise<string[]> => (await req({ op: "text" })).lines ?? [];
 const keys = (value: string) => req({ op: "keys", keys: value });
 
-await Bun.sleep(3_500);
+/** 双击 ← 开 Hub → 选中 peer 行 → enter；返回 enter 之后的整帧文本。 */
+async function openHub(): Promise<string[]> {
+	await keys("left");
+	await Bun.sleep(120);
+	await keys("left");
+	await Bun.sleep(1_500);
+	return frame();
+}
 
-// 一条 /ping：命令层就地回，不起模型轮次，只把 peer 登记进 registry（Hub 才有东西可点）。
-writeFileSync(
-	path.join(mockDir, "inbox", "001.json"),
-	JSON.stringify({ scope: "c2c", targetId: "A1B2C3D4E5F6A7B8", content: "/ping", messageId: "hub-1" }),
-);
-await Bun.sleep(1_500);
-
-// 双击 ← 打开 Agent Hub（第二次要落在 40–500ms 窗口里）。
-await keys("left");
-await Bun.sleep(120);
-await keys("left");
-await Bun.sleep(1_500);
-let lines = await frame();
-check(
-	lines.some(line => /roster|agents|Agents/.test(line)),
-	"双击 ← 打开了 Agent Hub",
-	lines.filter(line => line.trim()).slice(-3).join(" | ").slice(0, 160),
-);
-
-const peerRow = lines.findIndex(line => line.includes(PEER_ID));
-check(peerRow >= 0, "Hub 列表里有 QQ peer 行", `row=${peerRow}`);
-if (peerRow >= 0) {
-	// 先把光标移到 peer 行（j = 下移），再 enter 打开。
+/** 在已打开的 Hub 里把光标移到 peer 行并 enter；返回 enter 之后的整帧文本。 */
+async function openSelectedPeer(): Promise<string> {
 	for (let attempt = 0; attempt < 12; attempt++) {
 		const current = await frame();
-		const selected = current.findIndex(line => /[▸>›]/.test(line.slice(0, 3)) && line.includes(PEER_ID));
-		if (selected >= 0) break;
+		if (current.some(line => /[▸>›]/.test(line.slice(0, 3)) && line.includes(PEER_ID))) break;
 		await keys("j");
 		await Bun.sleep(300);
 	}
 	await keys("enter");
 	await Bun.sleep(2_500);
-	lines = await frame();
-	const all = lines.join("\n");
-	check(
-		!all.includes("undefined is not an object"),
-		"点 peer 不再触发 JSC 崩溃（undefined is not an object）",
-		(all.match(/undefined is not an object[^\n]{0,80}/) ?? [""])[0],
-	);
-	check(
-		all.includes("外部渠道端点"),
-		"给出可读说明：peer 是外部渠道端点、不是可查看的 omp 子会话",
-		lines.filter(line => line.includes("外部渠道端点")).join(" | ").slice(0, 200),
-	);
+	return (await frame()).join("\n");
 }
+
+await Bun.sleep(3_500);
+
+// ① 一条 /ping：命令层就地回（不起模型轮次），只把 peer 登记进 registry。
+writeFileSync(
+	path.join(mockDir, "inbox", "001.json"),
+	JSON.stringify({ scope: "c2c", targetId: "A1B2C3D4E5F6A7B8", content: "/ping", messageId: "hub-1" }),
+);
+await Bun.sleep(1_500);
+let lines = await openHub();
+check(
+	lines.some(line => /roster|agents|Agents/.test(line)),
+	"双击 ← 打开了 Agent Hub",
+	lines.filter(line => line.trim()).slice(-2).join(" | ").slice(0, 120),
+);
+check(
+	lines.some(line => line.includes(PEER_ID)),
+	"Hub 列表里有 QQ peer 行",
+	`row=${lines.findIndex(line => line.includes(PEER_ID))}`,
+);
+await keys("escape");
+await Bun.sleep(600);
+
+// ② 空闲状态下点 peer：本版 omp 的 ⏎ 是聚焦实时会话 → 明确拒绝，不是 JSC 崩。
+await openHub();
+const after = await openSelectedPeer();
+check(!after.includes("undefined is not an object"), "点 peer 不再触发 JSC 崩溃");
+check(
+	after.includes("外部渠道端点"),
+	"enter = 聚焦实时会话（本版 omp）：给出可读拒绝，而不是崩",
+	after.split("\n").find(line => line.includes("外部渠道端点"))?.trim().slice(0, 120) ?? "(未出现)",
+);
+await keys("escape");
+await Bun.sleep(600);
+
+// ③ 长消息（超过卡片正文上限）：转录要完整，卡片会被截断。
+writeFileSync(
+	path.join(mockDir, "inbox", "002.json"),
+	JSON.stringify({ scope: "c2c", targetId: "A1B2C3D4E5F6A7B8", content: MESSAGE, messageId: "hub-2" }),
+);
+const transcriptFile = path.join(stateDir, "qqbot-transcripts", `${PEER_ID}.jsonl`);
+const deadline = Date.now() + 90_000;
+const readTranscript = async (): Promise<string> => {
+	try {
+		return await Bun.file(transcriptFile).text();
+	} catch {
+		return "";
+	}
+};
+// 等「文件里出现这条原文」而不是「文件存在」：/ping 的回复会先把文件建出来。
+let transcriptText = "";
+while (Date.now() < deadline) {
+	transcriptText = await readTranscript();
+	if (transcriptText.includes(MESSAGE)) break;
+	await Bun.sleep(500);
+}
+check(existsSync(transcriptFile), "peer 的转录文件由真实消息产生", transcriptFile);
+check(transcriptText.includes(MESSAGE), "转录里是该条消息的完整原文（8300+ 字符）");
+check(
+	transcriptText.includes(MESSAGE_TAIL),
+	"转录里有那条消息的结尾（没有在 8000 处被截断）",
+	`转录长度=${transcriptText.length}`,
+);
+
+// ④ 人要看**完整**消息的直接入口：/qq log（卡片正文有 8000 字符上限，转录没有）。
+await req({ op: "paste", text: `/qq log ${PEER_ID}` });
+await keys("enter");
+await Bun.sleep(1_500);
+const logged = (await frame()).join("\n");
+// 断言 /qq log **自己的输出**（头部说明了完整转录路径），而不是撞上主会话卡片里的同一条正文。
+const logLine = logged.split("\n").find(line => line.includes("[qq] "));
+check(
+	logged.includes("完整转录：") && logLine !== undefined,
+	"「/qq log <peer>」打印转录（长正文按条截断 + 给出完整文件路径）",
+	(logLine !== undefined ? `${logLine.includes("本条见文件") ? "含截断提示·" : ""}${logLine.trim().slice(0, 80)}` : "(没有 /qq log 输出)"),
+);
+
+// ⑤ 人要在 TUI 里查命令清单：/qq help（之前只能看命令面板的描述行）。
+await req({ op: "paste", text: "/qq help" });
+await keys("enter");
+await Bun.sleep(1_200);
+const help = (await frame()).join("\n");
+check(
+	help.includes("/qq 子命令：") && help.includes("- log <peer>"),
+	"「/qq help」列出全部子命令",
+	help.split("\n").find(line => line.includes("- log <peer>"))?.trim().slice(0, 120) ?? "(未出现)",
+);
+
+// ⑥ 同一能力在三个面同名：/qq list（人）· /list（QQ 侧）· qq list（模型）。
+await req({ op: "paste", text: "/qq list" });
+await keys("enter");
+await Bun.sleep(1_200);
+const listed = (await frame()).join("\n");
+// 认 /qq list **自己的输出**（共享格式化里有「最近活跃」），别撞上主会话的卡片标题。
+const listedLine = listed.split("\n").find(line => line.includes(PEER_ID) && line.includes("最近活跃"));
+check(
+	listed.includes("已知 QQ 会话") && listedLine !== undefined,
+	"「/qq list」列出会话（与工具 action list 同名同格式）",
+	listedLine?.trim().slice(0, 120) ?? "(未出现)",
+);
 
 await req({ op: "quit" });
 await Bun.sleep(400);

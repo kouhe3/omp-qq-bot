@@ -13,6 +13,7 @@ import type { PeerDirectory, PeerRecord } from "./peers";
 import type { PanelApi } from "./panels";
 import { decideInbound } from "./policy";
 import { DEFAULT_CHANNEL_TIMEOUTS, withTimeout, type ChannelTimeouts } from "./timeout";
+import type { TranscriptEntry } from "./transcript";
 import type { InboundEvent, MediaKind, MediaSource, OutboundTarget, QqTransport } from "./types";
 
 /** 入站处理结果：已投递给宿主 / 暂存待投（宿主导入未就绪）/ 被策略跳过。 */
@@ -45,7 +46,13 @@ export interface QqChannelOptions {
 	onOutbound?: (peerId: string) => void;
 	/** 出网调用预算（默认见 DEFAULT_CHANNEL_TIMEOUTS）；单测注入小值。 */
 	timeouts?: Partial<ChannelTimeouts>;
+	/**
+	 * 转录落盘（Agent Hub 的转录视图据此显示**完整**消息，卡片正文是截断过的）。
+	 * 只记「真的进了会话」的入站与我们发出的出站；被准入策略挡下的不记。
+	 */
+	transcript?: { record(peerId: string, entry: TranscriptEntry): void };
 }
+
 
 export interface ChannelStatus {
 	running: boolean;
@@ -108,6 +115,15 @@ export class QqChannel {
 			return "skipped";
 		}
 		const peer = this.#options.peers.ensure(event);
+		// 转录在 intercept **之前**记：这是渠道收发的全量账（含被拦下的命令/静音消息的原文），
+		// 原卡片正文有 8000 字符上限、命令回复也只记一半，都不是「完整消息」。被准入策略
+		// 挡下的（decideInbound 拒绝）仍不记——那些从来没被当作发给我们的消息。
+		this.#options.transcript?.record(peer.id, {
+			role: "user",
+			text: event.content,
+			ts: event.timestamp,
+			...(event.senderName ? { senderName: event.senderName } : {}),
+		});
 		if (this.#options.intercept && (await this.#options.intercept(event, peer))) return "handled";
 		const body = formatInboundBody(event, this.#options.config.groupHistory);
 		const target: OutboundTarget = { scope: peer.scope, targetId: peer.targetId, msgId: event.messageId };
@@ -169,6 +185,8 @@ export class QqChannel {
 			this.#timeouts.send,
 			"发送 QQ 消息",
 		);
+		// 发出去的那份也进转录，Hub 视图里能看到完整往返。
+		this.#options.transcript?.record(peer.id, { role: "assistant", text: trimmed });
 		this.#options.peers.touch(peer.id);
 		this.#options.onOutbound?.(peer.id);
 	}

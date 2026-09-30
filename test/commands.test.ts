@@ -168,6 +168,12 @@ describe("SlashRouter", () => {
 		expect(h.muted.has(PEER.id)).toBe(false);
 	});
 
+	test("列会话的命令名与 TUI /qq list、工具 qq list 同名（一个能力一个名字）", () => {
+		const h = makeRouter();
+		expect(h.router.commandNames).toContain("list");
+		expect(h.router.commandNames).not.toContain("peers");
+	});
+
 	test("未认识的 /xxx 交给模型（ignored），静默吞掉更危险", async () => {
 		const h = makeRouter();
 		expect(await h.router.handle(event({ content: "/model gpt" }), PEER, h.reply)).toBe("ignored");
@@ -176,11 +182,11 @@ describe("SlashRouter", () => {
 
 	test("转发白名单命中时交给宿主，未命中时明确回绝", async () => {
 		const hit = makeRouter({ commands: { forward: ["qq"] }, forwardable: ["qq"] });
-		expect(await hit.router.handle(event({ content: "/qq peers" }), PEER, hit.reply)).toBe("forwarded");
-		expect(hit.forwarded).toEqual(["/qq peers"]);
+		expect(await hit.router.handle(event({ content: "/qq list" }), PEER, hit.reply)).toBe("forwarded");
+		expect(hit.forwarded).toEqual(["/qq list"]);
 
 		const miss = makeRouter({ commands: { forward: ["qq"] } });
-		expect(await miss.router.handle(event({ content: "/qq peers" }), PEER, miss.reply)).toBe("handled");
+		expect(await miss.router.handle(event({ content: "/qq list" }), PEER, miss.reply)).toBe("handled");
 		expect(miss.replies[0]).toContain("宿主没有这个命令");
 	});
 
@@ -243,7 +249,7 @@ describe("SlashRouter", () => {
 			compact: async () => {},
 			contextUsage: () => undefined,
 		});
-		expect(await router.handle(event({ content: "/peers" }), PEER, h.reply)).toBe("handled");
+		expect(await router.handle(event({ content: "/list" }), PEER, h.reply)).toBe("handled");
 		expect(h.replies[0]).toContain("执行失败");
 	});
 });

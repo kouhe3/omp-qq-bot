@@ -98,14 +98,14 @@ write  path: "agent://qq-c2c-a1b2c3d4e5f6a7b8"  content: "收到"
 
 | action | 作用 |
 |---|---|
-| `list` | 列出已知会话（id / 别名 / 最近活跃） |
+| `list` | 列出已知 QQ 会话（与 `/qq list`、QQ 侧 `/list` 同名同格式） |
 | `send` | 显式发文本 |
 | `media` | 发图片/视频/语音/文件（`write` 只能发文本） |
 | `status` | 连接状态、凭据、单实例锁归属 |
 | `alias` | 给长 openid 起人话名 |
 | `panel` | 用 REST API 注册/复用 QQ 指令面板（幂等） |
 
-`/qq` 命令（人在 TUI 用）：`status` / `connect` / `disconnect` / `peers` / `alias <peer> <名字>` / `allow <peer|openid|clear>` / `panel` / `restart`。
+`/qq` 命令（人在 TUI 用）：`help` / `status`（默认） / `connect` / `disconnect` / `list` / `log <peer> [条数]` / `alias <peer> <名字>` / `allow <peer|openid|clear>` / `panel` / `restart`；`/qq help`（或 `/qq ?`）就地列出全部，未认识的子命令也会带上这份清单。
 
 **状态栏**（每个 omp 会话各自一格，抬头就知道这个会话在不在收 QQ 消息）：
 
@@ -120,7 +120,23 @@ write  path: "agent://qq-c2c-a1b2c3d4e5f6a7b8"  content: "收到"
 
 换手流程：A 里 `/qq disconnect` → B 里 `/qq connect`（peer 表从磁盘恢复，B 能继续 `write agent://<peer>`）。B 的状态**不需要手动刷**：没连着时每 10s 只读看一眼锁文件。
 
-QQ 侧斜杠命令（客户端拦截）：`/help`、`/status`、`/peers`、`/alias`、`/ping`、`/usage`、`/compact`、`/stop`、`/quiet on|off`；支持 `/命令?` 查用法；未认识的 `/xxx` 当普通消息交给模型（不静默吞）。
+**看完整消息**（主会话的 irc 卡片正文有 8000 字符上限，超了会写「内容过长已截断」）：
+
+| 入口 | 谁能用 | 说明 |
+|---|---|---|
+| `/qq log <peer> [条数]` | 人（TUI） | 打印最近 N 条转录（含头部：完整转录文件路径；单条 >2000 字符按条截断并提示看文件） |
+| `qq log`（工具动作） | 模型 | 同一份渲染（`formatTranscriptDigest`），条数参数 `limit` |
+| Agent Hub → 选中该 peer → `⏎` | 人（TUI） | 18.4.x 的 `⏎` 是**聚焦实时会话**（peer 没有实时会话 → 明确拒绝）；更新的 omp 里该键是转录视图，会直接渲染这个文件 |
+| ~~`read history://<peer-id>`~~ | 模型 | **实测无效**：宿主的 resolve 先取 `ref.session.messages`（替身是空数组），文件分支根本走不到 → 只回一行标题。别再教模型用这条 |
+
+转录文件（`<QQBOT_STATE_DIR>/qqbot-transcripts/<peer-id>.jsonl`，宿主会话 jsonl 格式）：
+
+- 记的是**原文**（含群聊他人发言），仅本机可见；单文件超 4 MB 自动轮转（保留尾部 512 KB 的完整行），`tail` 只读文件尾 256 KB。
+- peer 被 LRU 淘汰或 `forget` 后文件**保留**（历史不因目录淘汰而消失；想清就删该目录）。
+- POSIX 上目录按 `0700`、文件按 `0600` 创建；文件名由 peerId 派生（有损映射，真实 openid 不会撞）。
+- 记录口径：过了准入策略的入站原文（含被命令层拦下、被静音的）＋ 我们发出的每条出站——渠道收发的全量账，不是「模型看过什么」。
+
+QQ 侧斜杠命令（客户端拦截）：`/help`、`/status`、`/list`、`/alias`、`/ping`、`/usage`、`/compact`、`/stop`、`/quiet on|off`；支持 `/命令?` 查用法；未认识的 `/xxx` 当普通消息交给模型（不静默吞）。
 
 ## 5. QQ 平台的能力边界（官方文档口径）
 
@@ -135,6 +151,8 @@ QQ 侧斜杠命令（客户端拦截）：`/help`、`/status`、`/peers`、`/ali
 | 撤回 | 发送后 2 分钟内 |
 
 超长回复按 `REPLY_BUDGET`（私聊 4 / 群聊 5 条）截断并记 warn。
+
+指令面板是**只创建不更新**的（`POST /v2/panels` 幂等按 `remark` 查重）：命令改名后已注册的面板里仍是旧条目，需要先在管理端删掉旧面板再 `/qq panel`。
 
 ## 6. 五个「平台/宿主限制 → 设计决定」
 
@@ -222,7 +240,10 @@ focusAgent → #attach(target)
 不做的事：不去凑齐真实 `AgentSession` 的面。那是一条无底洞（`statusLine.setSession` 会读 context/model/todos/job snapshot…），
 而且凑出来也只是个空壳视图——QQ 的真实对话在主会话里，不在 peer 上。
 
-回归测试：`test/e2e-hub.ts`（真 TUI：双击 ← 开 Hub → 选中 peer → enter），另有 `test/peers.test.ts` 的单测钉住这两个成员。
+回归测试：`test/e2e-hub.ts`（真 TUI：双击 ← 开 Hub → 选中 peer → enter → 断言可读拒绝、无 JSC 崩溃、`/qq log` 能打出完整原文），另有 `test/peers.test.ts` 的单测钉住这两个成员。
+
+**版本差异（实测）**：repo HEAD 的 Hub 把 agents 页 `⏎` 映射成转录视图（`enter:transcript`），而 18.4.x 的 `⏎` 是 `focusAgentSession`（提示行写的是 `⏎/click:open`）——所以本版点 peer 只能得到拒绝。
+peer 仍然挂了 `sessionFile`（每个 peer 一份 jsonl 转录，见 §4「看完整消息」）：一旦 `⏎` 走转录视图，这个文件会直接被渲染出来，不需要再改代码。
 
 ## 7. 审批与阻塞（与 QQ 的边界）
 
@@ -236,7 +257,7 @@ focusAgent → #attach(target)
 
 ## 8. 验证
 
-`bun test`（86 项）：准入策略、peer 目录（注册/淘汰/别名/持久化自洽）、正文格式化、斜杠命令路由、单实例锁（16 项，含只读 `peekBotLock`）、reply guard（14 项）、状态栏文案（8 项）、配置加载（文件/环境变量优先级）、渠道出网预算（4 项，含「transport 永不 resolve 也不挂死」的回归）。
+`bun test`（99 项）：准入策略、peer 目录（注册/淘汰/别名/持久化自洽）、正文格式化、斜杠命令路由、单实例锁（16 项，含只读 `peekBotLock`）、reply guard（14 项）、状态栏文案（8 项）、配置加载（文件/环境变量优先级）、渠道出网预算（4 项，含「transport 永不 resolve 也不挂死」的回归）、peer 转录格式与终端净化（11 项）。
 
 `bun run e2e` 八段（真实 omp 进程 + 模型，走 `mock` 传输层落盘收发，不需要 QQ 凭据）：
 
@@ -246,9 +267,9 @@ focusAgent → #attach(target)
 | `test/e2e-slash.ts` | `/help` 就地回复，且**没有模型轮次**、没有上下文注入 |
 | `test/e2e-single-instance.ts` | 两个进程一条入站 → 恰好一条回复、恰好一个进程起轮次 |
 | `test/e2e-reply-fallback.ts` | 无 `write` 工具时，兜底把该轮正文发给对方 |
-| `test/e2e-tool.ts` | `qq` 工具 `status`/`list` 可用；peer 跨进程从磁盘恢复 |
+| `test/e2e-tool.ts` | `qq` 工具 `status`/`list`/`log` 可用；peer 跨进程从磁盘恢复；`log` 返回转录原文 |
 | `test/e2e-tui.ts` | **真 TUI**（PTY + `OMP_TUI_DEBUG` 命名管道驱动输入、读绘制窗口）：状态栏四种状态、入站后会话数实时 +1、非持有者被拒、A 断开后 B 靠轮询发现并接手且恢复出 peer 表 |
-| `test/e2e-hub.ts` | **真 TUI 驱动 Agent Hub**（双击 ← 打开 → j 选中 peer → enter）：不出现 `undefined is not an object`，并给出「外部渠道端点、不是可查看的 omp 子会话」的可读说明 |
+| `test/e2e-hub.ts` | **真 TUI 驱动 Agent Hub**（10 断言）：双击 ← 打开 → 选中 peer → enter 得到可读拒绝（无 JSC 崩）；8300+ 字符长消息在**卡片被截断、转录完整**；`/qq log`、`/qq help`、`/qq list` 的真实输出 |
 | `test/e2e-sdk-guard.ts` | 真实 `websocket` 路径 + 假凭据：40s 内**没有** `handler timed out` / `extension_error` 帧，状态栏从「连接中」收敛到「连接失败」，失败原因进日志，且失败后放掉单实例锁 |
 
 `test/e2e-tui.ts` 用 `QQBOT_STATE_DIR` 指向临时目录，不污染真实 `agentDir`。

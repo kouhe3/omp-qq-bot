@@ -84,8 +84,24 @@ export interface PeerRecord {
 	lastMsgId?: string;
 }
 
+/**
+ * peer 的一行人话。**TUI 的 `/qq list`、QQ 侧 `/list`、工具的 `qq list` 共用这一份**——
+ * 之前两处各写一遍，字段已经漂了（一边有 scope、另一边有 lastSeen）。
+ */
+export function describePeer(peer: PeerRecord): string {
+	const scope = peer.scope === "c2c" ? "私聊" : "群";
+	const alias = peer.alias ? `（${peer.alias}）` : "";
+	const when = new Date(peer.lastSeen).toISOString().replace("T", " ").slice(0, 16);
+	return `${peer.id} ${scope}${alias} · 最近活跃 ${when}`;
+}
+
 export interface PeerDirectoryOptions {
 	registry: PeerRegistry;
+	/**
+	 * 该 peer 的转录文件路径（挂到 `sessionFile`，Agent Hub 的转录视图据此加载）。
+	 * 缺省时 `sessionFile: null`——Hub 里就只看得到「没有会话文件」。
+	 */
+	transcriptPath?: (peerId: string) => string;
 	/** 主 agent id（peer 的 parentId）。 */
 	mainAgentId: string;
 	/** 出站投递实现：把 IRC 正文发到 QQ。 */
@@ -144,7 +160,7 @@ export class PeerDirectory {
 			// 鸭子类型：宿主只按 PeerSessionAdapter 的面使用这个替身（PeerRegistry 的
 			// session 字段声明为 unknown，因此这里不需要断言）。
 			session: adapter,
-			sessionFile: null,
+			sessionFile: this.#options.transcriptPath?.(record.id) ?? null,
 			activity: record.scope === "c2c" ? "QQ 私聊渠道" : "QQ 群渠道",
 			createdAt: record.lastSeen,
 			lastActivity: record.lastSeen,

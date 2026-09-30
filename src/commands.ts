@@ -15,7 +15,7 @@
 import type { ChannelStatus } from "./channel";
 import type { QqBotConfig } from "./config";
 import type { QqLogger } from "./log";
-import type { PeerDirectory, PeerRecord } from "./peers";
+import { describePeer, type PeerDirectory, type PeerRecord } from "./peers";
 import type { InboundEvent } from "./types";
 
 /** 命令 handler 的运行上下文。 */
@@ -113,12 +113,13 @@ export class SlashRouter {
 				},
 			},
 			{
-				name: "peers",
+				name: "list",
 				description: "列出已知 QQ 会话",
 				handler: () => {
-					const list = deps.peers.list();
-					if (list.length === 0) return "还没有 QQ 会话";
-					return list.map(peer => `${peer.id}${peer.alias ? `（${peer.alias}）` : ""} · ${peer.scope}`).join("\n");
+					const known = deps.peers.list();
+					if (known.length === 0) return "还没有 QQ 会话";
+					// 与 TUI 的 /qq list、工具 qq list 共用同一份格式化（见 src/peers.ts）。
+					return [`已知 QQ 会话 ${known.length} 个：`, ...known.map(describePeer)].join("\n");
 				},
 			},
 			{

@@ -14,9 +14,10 @@ import path from "node:path";
 const PEER_ID = "qq-c2c-a1b2c3d4e5f6a7b8";
 const TARGET_ID = "A1B2C3D4E5F6A7B8";
 const PROMPT = [
-	"请按顺序调用 qq 工具两次，并把工具返回的原始文本原样作为最终回答输出：",
+	"请按顺序调用 qq 工具三次，并把工具返回的原始文本原样作为最终回答输出：",
 	'1. {"action":"status"}',
 	'2. {"action":"list"}',
+	`3. {"action":"log","peer":"${PEER_ID}"}`,
 	"不要解释，不要改动文本。",
 ].join("\n");
 
@@ -85,6 +86,8 @@ if (transcript) {
 	check(text.includes("渠道：运行中（transport=mock）"), "qq status 报告渠道运行中");
 	check(text.includes("已知 QQ 会话"), "qq list 返回了 peer 列表");
 	check(text.includes(PEER_ID), `进程 A 写在磁盘上的 peer 被进程 B 恢复（${PEER_ID}）`);
+	// qq log：模型侧的「看完整消息」入口（主会话卡片正文有 8000 字符上限）。
+	check(text.includes("完整转录：") && text.includes("[qq] /ping"), "qq log 动作返回转录内容（含入站原文）");
 }
 
 console.log(failures.length === 0 ? "\nE2E(tool) PASS" : `\nE2E(tool) FAIL（${failures.length}）：${failures.join(" / ")}`);

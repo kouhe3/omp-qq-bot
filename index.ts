@@ -17,10 +17,11 @@ import { parseSlash, SlashRouter } from "./src/commands";
 import { loadConfig, type QqBotConfig } from "./src/config";
 import { acquireBotLock, peekBotLock, type BotLock } from "./src/lock";
 import type { QqLogger } from "./src/log";
-import { PeerDirectory, type PeerRecord, type PeerRegistry } from "./src/peers";
+import { describePeer, PeerDirectory, type PeerRecord, type PeerRegistry } from "./src/peers";
 import type { QqTimers } from "./src/channel";
 import { ensureCommandPanel, type PanelInstallResult } from "./src/panels";
 import { DEFAULT_CHANNEL_TIMEOUTS, withTimeout } from "./src/timeout";
+import { formatTranscriptDigest, PeerTranscripts } from "./src/transcript";
 import { encodePeerId } from "./src/peer-id";
 import { lastAssistantText, ReplyGuard, runReplyFallback } from "./src/reply-guard";
 import { applyQqStatus, QQ_STATUS_KEY, type StatusUiHost } from "./src/status";
@@ -30,6 +31,19 @@ import { SdkTransport } from "./src/transports/sdk";
 import type { InboundEvent, QqTransport } from "./src/types";
 
 const PEER_FILENAME = "qqbot-peers.json";
+
+/** `/qq help` 的输出（人看的：每个 verb 一行）。 */
+const QQ_HELP = [
+	"/qq 子命令：",
+	"- status：连接/传输层/会话数 + 单实例锁归属（默认）",
+	"- connect / disconnect：本会话接管或交出 QQ 渠道",
+	"- list：已知 QQ 会话（id / 别名 / 最近活跃；工具里同名 action）",
+	"- log <peer> [条数]：最近的完整消息记录",
+	"- alias <peer> <名字>：给会话起人话名",
+	"- allow <peer|openid|clear>：谁能用 QQ 侧命令",
+	"- panel：注册/复用 QQ 指令面板",
+	"- restart：重连网关（不重读配置）",
+].join("\n");
 
 interface QqRuntime {
 	config: QqBotConfig;
@@ -53,6 +67,8 @@ interface QqRuntime {
 	statusTimer?: Timer;
 	/** 宿主托管定时器（captured at session_start）。 */
 	timers: QqTimers;
+	/** 每个 peer 的 jsonl 转录（`/qq log` 与 Hub 的转录视图共用）。 */
+	transcripts: PeerTranscripts;
 	/** 最近一次启动/连接失败；状态栏优先展示，成功后清空。 */
 	failed?: string;
 	started: boolean;
@@ -120,9 +136,12 @@ function ensureRuntime(pi: ExtensionAPI, ctx: ExtensionContext): QqRuntime {
 	const ui: StatusUiHost = ctx.ui;
 
 	let channel: QqChannel | undefined;
+	// 每个 peer 一份 jsonl 转录：Agent Hub 的转录视图（Enter）据此显示完整消息。
+	const transcripts = new PeerTranscripts(path.join(config.stateDir, "qqbot-transcripts"), logger);
 	const peers = new PeerDirectory({
 		registry,
 		mainAgentId,
+		transcriptPath: peerId => transcripts.pathFor(peerId),
 		send: async (peer, text) => {
 			if (!channel) throw new Error("QQ 渠道未启动");
 			await channel.sendText(peer, text);
@@ -250,6 +269,7 @@ function ensureRuntime(pi: ExtensionAPI, ctx: ExtensionContext): QqRuntime {
 		logger,
 		timers,
 		intercept,
+		transcript: transcripts,
 		onOutbound: peerId => guard.clear(peerId),
 	});
 	const created: QqRuntime = {
@@ -264,6 +284,7 @@ function ensureRuntime(pi: ExtensionAPI, ctx: ExtensionContext): QqRuntime {
 		guard,
 		ui,
 		timers,
+		transcripts,
 		started: false,
 	};
 	describeOwnership(created);
@@ -454,7 +475,7 @@ function applyAllowedOpenid(target: QqRuntime, reference: string | undefined): s
 	}
 	if (!reference) {
 		const current = commands.allowFrom.length > 0 ? commands.allowFrom.join("、") : "(空 = 不限)";
-		return `命令白名单：${current}\n用法：/qq allow <peer id|openid>、/qq allow clear；openid 见 /qq peers`;
+		return `命令白名单：${current}\n用法：/qq allow <peer id|openid>、/qq allow clear；openid 见 /qq list`;
 	}
 	const openid = target.peers.resolve(reference)?.targetId ?? reference;
 	if (!commands.allowFrom.some(entry => entry.toLowerCase() === openid.toLowerCase())) commands.allowFrom.push(openid);
@@ -470,6 +491,7 @@ export default function (pi: ExtensionAPI): void {
 			? {
 					peers: runtime.peers,
 					channel: runtime.channel,
+					transcripts: runtime.transcripts,
 					logger: runtime.logger,
 					notes: runtime.notes,
 					installPanel: runtime.installPanel,
@@ -478,7 +500,7 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerTool(defineQqTool(pi, deps));
 
 	pi.registerCommand("qq", {
-		description: "QQ 渠道：status | connect | disconnect | peers | alias <peer> <名字> | allow <peer|openid|clear> | panel | restart",
+		description: "QQ 渠道：status | connect | disconnect | list | log <peer> [条数] | alias <peer> <名字> | allow <peer|openid|clear> | panel | restart（/qq help 看全部）",
 		handler: async (args, ctx) => {
 			const current = runtime;
 			if (!current) {
@@ -487,6 +509,10 @@ export default function (pi: ExtensionAPI): void {
 			}
 			const [verb = "status", ...rest] = args.trim().split(/\s+/);
 			const notify = (text: string, type: "info" | "warning" | "error" = "info"): void => ctx.ui.notify(text, type);
+			if (verb === "help" || verb === "?") {
+				notify(QQ_HELP);
+				return;
+			}
 			if (verb === "status") {
 				const status = current.channel.status();
 				notify(
@@ -498,13 +524,35 @@ export default function (pi: ExtensionAPI): void {
 				);
 				return;
 			}
-			if (verb === "peers") {
-				const peers = current.peers.list();
+			if (verb === "list") {
+				const known = current.peers.list();
 				notify(
-					peers.length
-						? peers.map(peer => `${peer.id}${peer.alias ? `（${peer.alias}）` : ""} · ${peer.scope}`).join("\n")
+					known.length
+						? [`已知 QQ 会话 ${known.length} 个：`, ...known.map(describePeer)].join("\n")
 						: "还没有 QQ 会话",
 				);
+				return;
+			}
+			if (verb === "log") {
+				// 人要看**完整**消息时的直接入口：主会话的 irc 卡片正文有 8000 字符上限。
+				// 末尾的纯数字 token 当条数，其余当作 peer 引用（别名里可以有空格）。
+				const last = rest[rest.length - 1];
+				const tail = last !== undefined && /^\d+$/.test(last) ? rest.slice(0, -1) : rest;
+				const reference = tail.join(" ").trim();
+				const known = current.peers.list();
+				const peer = reference ? current.peers.resolve(reference) : known.length === 1 ? known[0] : undefined;
+				if (!peer) {
+					notify(
+						known.length === 0
+							? "还没有 QQ 会话"
+							: `用法：/qq log <peer|openid|别名> [条数]\n${known.map(describePeer).join("\n")}`,
+						known.length === 0 ? "info" : "warning",
+					);
+					return;
+				}
+				const limit = Math.min(50, Math.max(1, last !== undefined && /^\d+$/.test(last) ? Number(last) : 6));
+				const file = current.transcripts.pathFor(peer.id);
+				notify(formatTranscriptDigest(current.transcripts.tail(peer.id, limit), file));
 				return;
 			}
 			if (verb === "alias") {
@@ -566,7 +614,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 				return;
 			}
-			notify(`未知子命令：${verb}`, "warning");
+			notify(`未知子命令：${verb}\n${QQ_HELP}`, "warning");
 		},
 	});
 

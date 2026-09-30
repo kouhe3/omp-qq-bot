@@ -9,7 +9,8 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/
 import type { ChannelStatus } from "./channel";
 import type { QqLogger } from "./log";
 import type { PanelInstallResult } from "./panels";
-import type { PeerDirectory, PeerRecord } from "./peers";
+import { describePeer, type PeerDirectory, type PeerRecord } from "./peers";
+import { formatTranscriptDigest, type TranscriptEntry } from "./transcript";
 import type { MediaKind } from "./types";
 
 export interface QqToolDeps {
@@ -20,6 +21,8 @@ export interface QqToolDeps {
 		status(): ChannelStatus;
 	};
 	logger: QqLogger;
+	/** peer 转录（`log` 动作读最近原文；正文不截断）。 */
+	transcripts: { tail(peerId: string, limit: number): TranscriptEntry[]; pathFor(peerId: string): string };
 	/** 渠道启动前的配置提示（缺凭据等）。 */
 	notes: string[];
 	/** 用 REST API（`/v2/panels`）注册/复用 QQ 指令面板。 */
@@ -37,12 +40,6 @@ interface QqToolDetails {
 	panel?: PanelInstallResult;
 }
 
-function describePeer(peer: PeerRecord): string {
-	const scope = peer.scope === "c2c" ? "私聊" : "群";
-	const alias = peer.alias ? `（${peer.alias}）` : "";
-	const when = new Date(peer.lastSeen).toISOString().replace("T", " ").slice(0, 16);
-	return `- \`${peer.id}\` ${scope}${alias} 最近活跃 ${when}`;
-}
 
 export function defineQqTool(pi: ExtensionAPI, getDeps: () => QqToolDeps | undefined) {
 	const z = pi.zod;
@@ -50,11 +47,11 @@ export function defineQqTool(pi: ExtensionAPI, getDeps: () => QqToolDeps | undef
 		name: "qq",
 		label: "QQ",
 		description:
-			"QQ 消息渠道。回消息默认用 write（path: agent://qq-c2c-<openid> / qq-group-<openid>）；本工具用于：list 查 peer、media 发图片/视频/语音/文件（write 只能发文本）、status 看连接状态、alias 给长 openid 起人话名。",
+			"QQ 消息渠道。回消息默认用 write（path: agent://qq-c2c-<openid> / qq-group-<openid>）；本工具用于：list 查 peer、log 读最近若干条完整消息、media 发图片/视频/语音/文件（write 只能发文本）、status 看连接状态、alias 给长 openid 起人话名。入站卡片正文超过 8000 字符会被截断（出站不截断），要原文用 log。",
 		loadMode: "essential" as const,
 		approval: "write" as const,
 		parameters: z.object({
-			action: z.enum(["list", "status", "media", "alias", "send", "panel"]).describe("操作类型"),
+			action: z.enum(["list", "status", "media", "alias", "send", "panel", "log"]).describe("操作类型"),
 			peer: z.string().optional().describe("peer id / openid / 别名（list、status 不需要）"),
 			text: z.string().optional().describe("send：文本内容"),
 			path: z.string().optional().describe("media：本地文件路径"),
@@ -63,11 +60,12 @@ export function defineQqTool(pi: ExtensionAPI, getDeps: () => QqToolDeps | undef
 			name: z.string().optional().describe("alias：新名字；media：发送时的文件名"),
 			caption: z.string().optional().describe("media：随媒体附带的文字说明"),
 			panel: z.boolean().optional().describe("panel：true 时用 REST API 注册/复用 QQ 指令面板"),
+			limit: z.number().optional().describe("log：读最近多少条（默认 6，上限 50）"),
 		}),
 		async execute(
 			_toolCallId: string,
 			params: {
-				action: "list" | "status" | "media" | "alias" | "send" | "panel";
+				action: "list" | "status" | "media" | "alias" | "send" | "panel" | "log";
 				peer?: string;
 				text?: string;
 				path?: string;
@@ -76,6 +74,7 @@ export function defineQqTool(pi: ExtensionAPI, getDeps: () => QqToolDeps | undef
 				name?: string;
 				caption?: string;
 				panel?: boolean;
+				limit?: number;
 			},
 			_signal: AbortSignal | undefined,
 			_onUpdate: unknown,
@@ -103,10 +102,29 @@ export function defineQqTool(pi: ExtensionAPI, getDeps: () => QqToolDeps | undef
 							content: [
 								{
 									type: "text" as const,
-									text: [`已知 QQ 会话 ${peers.length} 个（回消息：write path: "agent://<id>"）：`, ...peers.map(describePeer)].join("\n"),
+									text: [`已知 QQ 会话 ${peers.length} 个（回消息：write path: "agent://<id>"）：`, ...peers.map(peer => `- ${describePeer(peer)}`)].join("\n"),
 								},
 							],
 							details: { action: params.action, peers } satisfies QqToolDetails,
+						};
+					}
+					case "log": {
+						const peer = params.peer
+							? deps.peers.resolve(params.peer)
+							: deps.peers.list().length === 1
+								? deps.peers.list()[0]
+								: undefined;
+						if (!peer) throw new Error(`找不到 QQ 会话：${params.peer ?? "(未提供 peer)"}`);
+						const limit = Math.min(50, Math.max(1, Math.floor(params.limit ?? 6)));
+						const file = deps.transcripts.pathFor(peer.id);
+						return {
+							content: [
+								{
+									type: "text" as const,
+									text: formatTranscriptDigest(deps.transcripts.tail(peer.id, limit), file),
+								},
+							],
+							details: { action: params.action, peers: [peer] } satisfies QqToolDetails,
 						};
 					}
 					case "status": {
