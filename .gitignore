@@ -32,3 +32,6 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 # Finder (MacOS) folder config
 .DS_Store
+
+# 上游 issue 草稿（针对 can1357/oh-my-pi，未提交，见 tasks/*.md 的头部注释）
+tasks/
