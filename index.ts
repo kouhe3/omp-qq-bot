@@ -406,7 +406,9 @@ async function disconnectQq(target: QqRuntime): Promise<string> {
 		target.logger.warn("QQ 渠道停止失败", { error: error instanceof Error ? error.message : String(error) });
 	}
 	// 先取快照再注销：别的会话接手后要能恢复出同一批 peer。
-	writePeers(target, target.peers.serialize());
+	// 只有持有者才有权限写：非持有者（凭据未配 / 别的进程在收）的 peer 目录是空的，
+	// 无条件落盘会把持有者刚存下的别名与 lastMsgId 覆盖成空表。
+	if (target.lock?.owned) writePeers(target, target.peers.serialize());
 	target.peers.clear();
 	target.lock?.release();
 	target.lock = undefined;
@@ -674,7 +676,8 @@ export default function (pi: ExtensionAPI): void {
 		}
 		// 先取快照再注销：peer 替身属于本次进程的 registry，退出前要摘掉，
 		// 但磁盘上要留住它们，下次会话才能继续 write agent://<peer>。
-		writePeers(current, current.peers.serialize());
+		// 同上：只有持有者写——否则未配凭据 / 只旁观的会话退出时会用空表覆盖真表。
+		if (current.lock?.owned) writePeers(current, current.peers.serialize());
 		current.peers.clear();
 		current.lock?.release();
 		ctx.ui.setStatus(QQ_STATUS_KEY, undefined);
