@@ -54,8 +54,8 @@ omp 没有给外部渠道留注册口（全仓无 `registerChannel`/`channelAdap
 cd ~/.omp/agent/extensions/tencent_qq_bot
 bun install
 bun x tsc --noEmit   # 类型检查
-bun test             # 80 项单测
-bun run e2e          # 六段端到端（不需要 QQ 凭据；最后一段起真 TUI）
+bun test             # 115 项单测
+bun run e2e          # 九段端到端（不需要 QQ 凭据；e2e:tui / e2e:hub 起真 TUI）
 ```
 
 `<agentDir>/qqbot.json`（可选；**不配也能加载**，只是不连网关，`/qq status` 会说缺什么）：
@@ -74,6 +74,8 @@ bun run e2e          # 六段端到端（不需要 QQ 凭据；最后一段起�
 ```
 
 环境变量覆盖同名项：`QQBOT_APP_ID`、`QQBOT_APP_SECRET`、`QQBOT_MARKDOWN`、`QQBOT_GROUPS`、`QQBOT_REQUIRE_MENTION`、`QQBOT_GROUP_HISTORY`、`QQBOT_TRANSPORT`(`websocket`/`mock`)、`QQBOT_MOCK_DIR`、`QQBOT_REPLY_FALLBACK`、`QQBOT_COMMANDS`、`QQBOT_COMMANDS_IN_GROUPS`、`QQBOT_COMMAND_ALLOW_FROM`、`QQBOT_COMMAND_FORWARD`、`QQBOT_COMMAND_PANEL`、`QQBOT_FORCE`（强抢单实例锁）。
+
+配置文件路径 `QQBOT_CONFIG_PATH`（**不配也可**，默认 = `<agentDir>/qqbot.json`）：指到别处即可让第二份实例读另一份配置，或让测试/脚本与机器上真实的 `qqbot.json` 隔离（指向一个不存在的路径＝全默认）。
 
 状态目录 `QQBOT_STATE_DIR`（**不配也可**，默认 = agentDir）：peer 表 `qqbot-peers.json` 与单实例锁 `qqbot.lock/` 的落脚处。指向别处即可在同一台机器上跑第二份互不干扰的实例，或让测试不污染真实状态。
 
@@ -105,7 +107,9 @@ write  path: "agent://qq-c2c-a1b2c3d4e5f6a7b8"  content: "收到"
 | `alias` | 给长 openid 起人话名 |
 | `panel` | 用 REST API 注册/复用 QQ 指令面板（幂等） |
 
-`/qq` 命令（人在 TUI 用）：`help` / `status`（默认） / `connect` / `disconnect` / `list` / `log <peer> [条数]` / `alias <peer> <名字>` / `allow <peer|openid|clear>` / `panel` / `restart`；`/qq help`（或 `/qq ?`）就地列出全部，未认识的子命令也会带上这份清单。
+`/qq` 命令（人在 TUI 用）：`help` / `status`（默认） / `connect` / `disconnect` / `list` / `log <peer> [条数]` / `send <peer> <正文>` / `alias <peer> <名字>` / `allow <peer|openid|clear>` / `panel` / `restart`；`/qq help`（或 `/qq ?`）就地列出全部，未认识的子命令也会带上这份清单。
+
+`/qq send <peer> <正文>` 是 daemon / 运维的宿主侧入口：`omp --mode rpc` 里 `prompt("/qq send <peer> 正文")` 就够，**不起模型轮次**、不占上下文。正文按原样送出——换行、连续空格、行首缩进都保留（只去首尾空白，见 `src/command-args.ts`）；引用支持 peer id / openid / 别名 / 显示名，别名含空格时按「最短命中前缀」解析，剩下的全是正文（`/qq alias` 的引用、`/qq log` 的引用同一套口径；`/qq allow` 仍只吃单个 token 或 `clear`）。它走的是和模型出站同一条路（被动回复、写转录、清「待回复」标记），渠道没在跑时回绝并提示 `/qq connect`。
 
 **状态栏**（每个 omp 会话各自一格，抬头就知道这个会话在不在收 QQ 消息）：
 
@@ -167,12 +171,14 @@ QQ 不是 mailbox：多个进程用同一 AppID 各建一条 WS，就会**各自
 |---|---|
 | 先到者 | 持有锁，连网关、写 peer 文件 |
 | 后到者 | 只旁观：不连网关、不写文件；状态栏显示占用者 pid；`/qq connect` 会被拒；没连着时每 10s 只读看一眼锁 |
+| 谁写 peer 表 | **只有锁持有者**：每个写入点都过 `lock.owned` 闸门（`/qq disconnect`、会话退出也一样）。非持有者（未配凭据、别的进程在收）的 peer 目录本来就是空的，无条件落盘会把持有者刚存下的别名与 `lastMsgId` 覆盖成空表 |
 | 持有者退出 | 释放锁（只删自己那份）；后到者下一次轮询就能看到"未连接（/qq connect）" |
 | 没配凭据的会话 | **不抢锁**（抢了只会挡住能连通的那个）；状态栏 `QQ ⨯ 未配置` |
 | 锁的获取时机 | **只在真正要连的时候**（`/qq connect` 或启动成功路径）——构造 runtime 时抢锁会让「开个 omp 会话」就在真实 agentDir 里留下锁与 peer 文件 |
 | 启动失败（凭据错、平台拒绝） | 立刻放锁并记日志，不占着位置 |
 | 主动换手 | A `/qq disconnect` → B `/qq connect`（peer 表从磁盘恢复） |
 | 持有者被 SIGKILL | 心跳超 90s（`staleMs`）后被接管 |
+| 抢锁撞上创建窗口（`mkdir` 完成、`meta.json` 还没落盘）/ `meta.json` 损坏 | 用**锁目录 mtime** 当心跳兜底：新鲜就不接管；真的坏了（目录也旧）超 `staleMs` 才接管。没有这道兜底时两个进程会同时判赢——各自收消息、各自回（`e2e:lock` 实际撞到过） |
 | 想强抢 | `QQBOT_FORCE=1` |
 
 e2e 断言：两个进程、一条入站 → **恰好一条回复、恰好一个进程起轮次**（`test/e2e-single-instance.ts`）。
@@ -187,7 +193,7 @@ e2e 断言：两个进程、一条入站 → **恰好一条回复、恰好一个
 
 模型对 peer 场景的惯例是把答案写在自己的输出里，而宿主对**主 agent 不做任何代发**（`prompts/system/irc-incoming.md`：No one replies on your behalf）→ 一轮跑完、QQ 那边什么都没收到，模型却以为答了。
 
-`src/reply-guard.ts`：入站投给模型时登记「对方在等回复」，任何出站（write/tool/命令回复）清掉标记；`agent_end`（且 `willContinue !== true`）时按 `replyFallback` 兜底：
+`src/reply-guard.ts`：入站投给模型时登记「对方在等回复」，任何出站（write/tool/命令回复/`/qq send`）清掉标记；`agent_end`（且 `willContinue !== true`）时按 `replyFallback` 兜底：
 
 | 模式 | 行为 |
 |---|---|
@@ -273,9 +279,9 @@ peer 是 `kind: "sub"` + `status: "idle"`，于是走 `focusAgentSession` → `e
 
 ## 8. 验证
 
-`bun test`（99 项）：准入策略、peer 目录（注册/淘汰/别名/持久化自洽）、正文格式化、斜杠命令路由、单实例锁（16 项，含只读 `peekBotLock`）、reply guard（14 项）、状态栏文案（8 项）、配置加载（文件/环境变量优先级）、渠道出网预算（4 项，含「transport 永不 resolve 也不挂死」的回归）、peer 转录格式与终端净化（11 项）。
+`bun test`（115 项）：准入策略、peer 目录（注册/淘汰/别名/持久化自洽）、正文格式化、斜杠命令路由、`/qq` 参数切分（10 项：verb + 原样余量、引用候选与「最短命中」、多行正文不被压平）、单实例锁（19 项，含只读 `peekBotLock`、`mkdir`→`meta` 创建窗口与 `touch` 刷新目录心跳）、reply guard（14 项）、状态栏文案（8 项）、配置加载（文件/环境变量优先级、`QQBOT_CONFIG_PATH`）、渠道出网预算（4 项，含「transport 永不 resolve 也不挂死」的回归）、peer 转录格式与终端净化（11 项）。
 
-`bun run e2e` 八段（真实 omp 进程 + 模型，走 `mock` 传输层落盘收发，不需要 QQ 凭据）：
+`bun run e2e` 九段（真实 omp 进程 + 模型，走 `mock` 传输层落盘收发，不需要 QQ 凭据）：
 
 | 脚本 | 断言 |
 |---|---|
@@ -284,9 +290,10 @@ peer 是 `kind: "sub"` + `status: "idle"`，于是走 `focusAgentSession` → `e
 | `test/e2e-single-instance.ts` | 两个进程一条入站 → 恰好一条回复、恰好一个进程起轮次 |
 | `test/e2e-reply-fallback.ts` | 无 `write` 工具时，兜底把该轮正文发给对方 |
 | `test/e2e-tool.ts` | `qq` 工具 `status`/`list`/`log` 可用；peer 跨进程从磁盘恢复；`log` 返回转录原文 |
+| `test/e2e-send.ts` | 宿主侧 `/qq send <peer> <正文>`（17 断言）：RPC `prompt` 派发、**零模型轮次**（`prompt_result.agentInvoked=false` + 5s 内无 `agent_start`）、outbox 收到正文且带被动回复 `msg_id`、那条出站也写进 peer 转录、多行正文原样（换行/连续空格/行首缩进）、含空格的别名能设也能当引用、缺正文与找不到 peer 都回绝且不发任何东西 |
 | `test/e2e-tui.ts` | **真 TUI**（PTY + `OMP_TUI_DEBUG` 命名管道驱动输入、读绘制窗口）：状态栏四种状态、入站后会话数实时 +1、非持有者被拒、A 断开后 B 靠轮询发现并接手且恢复出 peer 表 |
 | `test/e2e-hub.ts` | **真 TUI 驱动 Agent Hub**（13 断言）：双击 ← 打开 → 选中 peer → enter（宿主支持 `transcriptOnly` 时断言**转录视图渲染出那条 8300+ 字符消息的结尾**；18.4.x 上断言可读拒绝且 SKIP 该条）；`/qq log`、`/qq help`、`/qq list` 的真实输出。`QQBOT_E2E_OMP=<cli.ts>` 可指向源码 checkout 的宿主 |
-| `test/e2e-sdk-guard.ts` | 真实 `websocket` 路径 + 假凭据：40s 内**没有** `handler timed out` / `extension_error` 帧，状态栏从「连接中」收敛到「连接失败」，失败原因进日志，且失败后放掉单实例锁 |
+| `test/e2e-sdk-guard.ts` | 真实 `websocket` 路径 + 假凭据：40s 内**没有** `handler timed out` / `extension_error` 帧，状态栏从「连接中」收敛到「连接失败」，失败原因进日志，且失败后放掉单实例锁；另跑一个**完全没配凭据**的会话：照常启动、不占锁、不写 peer 表 |
 
 `test/e2e-tui.ts` 用 `QQBOT_STATE_DIR` 指向临时目录，不污染真实 `agentDir`。
 
@@ -294,7 +301,7 @@ peer 是 `kind: "sub"` + `status: "idle"`，于是走 `focusAgentSession` → `e
 
 - 未接的场景：QQ 频道（guild）/频道私信、Webhook 传输（配置位已留）、定时主动推送、内联键盘按钮与审批（omp 有自己的审批流，不做双份）。
 - **真实 QQ 网关路径（`transport: websocket`）尚未用真实凭据验证**；SDK 调用面按官方文档与 SDK 类型实现，行为未在真机确认。指令面板注册同理（REST 形状已按官方文档实现，未真机跑过）。
-- 内建 TUI 命令无法转发（§6.2），`commands.forward` 默认空。
+- 内建 TUI 命令无法转发（§6.2），`commands.forward` 默认空——一旦加入 `qq`，QQ 侧白名单用户就能用 `/qq send <别的 peer> 正文` 跨会话发送、乃至 `/qq disconnect`（§7 的审批边界同理，放开前先想清楚）。
 - 输入态保活靠 `ctx.setInterval`（裸定时器抛错会拆会话，已避开）。
 
 ## 10. 文件结构
@@ -312,11 +319,12 @@ src/reply-guard.ts      「一轮结束仍没回复」的兜底策略
 src/panels.ts           REST /v2/panels 指令面板（幂等）
 src/inbound-text.ts     入站正文（署名/引用/附件/群上下文）
 src/policy.ts           准入策略（纯函数）
+src/command-args.ts     `/qq` 参数切分（verb + 原样余量、引用候选）
 src/status.ts           状态栏文案（纯函数）+ 写入那一格
 src/timeout.ts          出网调用预算（withTimeout / DEFAULT_CHANNEL_TIMEOUTS）
 src/tool.ts             qq 工具
 src/lock.ts             单实例锁（acquire / 只读 peek）
 src/transports/sdk.ts   真实 QQ 网关（官方 SDK + 中间件链）
 src/transports/mock.ts  文件落盘传输层（e2e/离线联调）
-test/                   87 项单测 + 八段 e2e（真 TUI、Agent Hub、真实 sdk 路径守卫）
+test/                   115 项单测 + 九段 e2e（真 TUI、Agent Hub、真实 sdk 路径守卫）
 ```
