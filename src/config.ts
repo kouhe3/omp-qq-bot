@@ -226,7 +226,10 @@ export interface QqConfigOptions {
 export function loadConfig(agentDir: string, options: QqConfigOptions = {}): QqConfigLoad {
 	const notes = options.notes ?? [];
 	const env = options.env ?? (process.env as Record<string, string | undefined>);
-	const file = readConfigFile(path.join(agentDir, CONFIG_FILENAME), notes);
+	// 配置文件位置可被 `QQBOT_CONFIG_PATH` 改写（与 `QQBOT_STATE_DIR` 对称）：跑第二份实例用另一份
+	// 配置，或让 e2e 与机器上真实的 `qqbot.json` 隔离（指向一个不存在的路径 = 全默认）。
+	const configFile = asString(env.QQBOT_CONFIG_PATH) ?? path.join(agentDir, CONFIG_FILENAME);
+	const file = readConfigFile(configFile, notes);
 	const overrides = readEnv(env, notes);
 	const commandsFile = readCommandsFile(file.commands, notes);
 
@@ -258,7 +261,7 @@ export function loadConfig(agentDir: string, options: QqConfigOptions = {}): QqC
 		},
 		replyFallback:
 			overrides.replyFallback ?? (fileReplyFallback === "relay" || fileReplyFallback === "off" ? fileReplyFallback : "remind"),
-		configPath: path.join(agentDir, CONFIG_FILENAME),
+		configPath: configFile,
 		configured: Boolean(appId && appSecret),
 	};
 

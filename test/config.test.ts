@@ -20,6 +20,26 @@ describe("loadConfig: stateDir", () => {
 	});
 });
 
+describe("loadConfig: configPath", () => {
+	test("默认读 agentDir/qqbot.json", () => {
+		expect(loadConfig(EMPTY, { env: {} }).config.configPath).toBe(path.join(EMPTY, "qqbot.json"));
+	});
+
+	test("QQBOT_CONFIG_PATH 覆盖：指到别处（或指向不存在的路径＝全默认）", () => {
+		const dir = mkdtempSync(path.join(tmpdir(), "qqbot-config-"));
+		writeFileSync(path.join(dir, "other.json"), JSON.stringify({ appId: "1", appSecret: "s" }));
+		// agentDir 里放一份会让断言失败的配置：必须被 env 指走的那份取代。
+		writeFileSync(path.join(dir, "qqbot.json"), JSON.stringify({ appId: "should-not-be-read" }));
+		const { config } = loadConfig(dir, { env: { QQBOT_CONFIG_PATH: path.join(dir, "other.json") } });
+		expect(config.configPath).toBe(path.join(dir, "other.json"));
+		expect(config.appId).toBe("1");
+		expect(config.configured).toBe(true);
+		expect(loadConfig(dir, { env: { QQBOT_CONFIG_PATH: path.join(dir, "missing.json") } }).config.configured).toBe(
+			false,
+		);
+	});
+});
+
 describe("loadConfig: 文件 + env 优先级", () => {
 	test("配置文件缺省不报错，凭据缺失时 configured=false", () => {
 		const { config, notes } = loadConfig(EMPTY, { env: {} });
