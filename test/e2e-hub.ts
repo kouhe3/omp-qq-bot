@@ -46,7 +46,15 @@ console.log(`e2e(hub) 宿主：${ompCommand.join(" ")}`);
 const pipe = `\\\\.\\pipe\\qqbot-e2e-hub-${Date.now()}`;
 const proc = Bun.spawn(ompCommand, {
 	cwd: root,
-	env: { ...process.env, OMP_TUI_DEBUG: pipe, QQBOT_TRANSPORT: "mock", QQBOT_MOCK_DIR: mockDir, QQBOT_STATE_DIR: stateDir },
+	// 隔离机器上真实的 <agentDir>/qqbot.json（指到不存在的路径＝全默认）。
+	env: {
+		...process.env,
+		OMP_TUI_DEBUG: pipe,
+		QQBOT_TRANSPORT: "mock",
+		QQBOT_MOCK_DIR: mockDir,
+		QQBOT_STATE_DIR: stateDir,
+		QQBOT_CONFIG_PATH: path.join(root, "no-qqbot.json"),
+	},
 	terminal: { cols: 130, rows: 45, data() {} },
 });
 

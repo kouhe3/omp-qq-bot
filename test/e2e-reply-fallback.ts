@@ -55,6 +55,8 @@ const proc = Bun.spawn(["omp", "--mode", "rpc", "--auto-approve", "--tools=read"
 		QQBOT_TRANSPORT: "mock",
 		QQBOT_MOCK_DIR: mockDir,
 		QQBOT_STATE_DIR: stateDir,
+		// 隔离机器上真实的 <agentDir>/qqbot.json（指到不存在的路径＝全默认）。
+		QQBOT_CONFIG_PATH: path.join(root, "no-qqbot.json"),
 		QQBOT_REPLY_FALLBACK: "relay",
 	},
 	stdin: "pipe",

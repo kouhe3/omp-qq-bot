@@ -44,7 +44,14 @@ console.log(`e2e(tool) 目录：${root}`);
 const peersFile = path.join(stateDir, "qqbot-peers.json");
 const producer = Bun.spawn(["omp", "--mode", "rpc", "--auto-approve", "--tools=read"], {
 	cwd,
-	env: { ...process.env, QQBOT_TRANSPORT: "mock", QQBOT_MOCK_DIR: mockDir, QQBOT_STATE_DIR: stateDir },
+	// 隔离机器上真实的 <agentDir>/qqbot.json（指到不存在的路径＝全默认）。
+	env: {
+		...process.env,
+		QQBOT_TRANSPORT: "mock",
+		QQBOT_MOCK_DIR: mockDir,
+		QQBOT_STATE_DIR: stateDir,
+		QQBOT_CONFIG_PATH: path.join(root, "no-qqbot.json"),
+	},
 	stdin: "pipe",
 	stdout: "pipe",
 	stderr: "pipe",
@@ -66,7 +73,13 @@ check(peerWritten, "进程 A 把 peer 写进 QQBOT_STATE_DIR", peersFile);
 const startedAt = Date.now();
 const proc = Bun.spawn(["omp", "-p", "--auto-approve", "--tools=qq"], {
 	cwd,
-	env: { ...process.env, QQBOT_TRANSPORT: "mock", QQBOT_MOCK_DIR: mockDir, QQBOT_STATE_DIR: stateDir },
+	env: {
+		...process.env,
+		QQBOT_TRANSPORT: "mock",
+		QQBOT_MOCK_DIR: mockDir,
+		QQBOT_STATE_DIR: stateDir,
+		QQBOT_CONFIG_PATH: path.join(root, "no-qqbot.json"),
+	},
 	stdin: "pipe",
 	stdout: "pipe",
 	stderr: "pipe",

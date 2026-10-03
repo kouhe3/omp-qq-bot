@@ -26,6 +26,9 @@ const check = (ok: boolean, description: string, detail = ""): void => {
 const root = mkdtempSync(path.join(os.tmpdir(), "qqbot-e2e-sdk-"));
 const cwd = path.join(root, "cwd");
 const stateDir = path.join(root, "state");
+/** 机器上真实的 `<agentDir>/qqbot.json` 会带着真凭据漏进来（场景二要断言「完全没配」），
+ *  用 `QQBOT_CONFIG_PATH` 指到一个不存在的文件＝全默认。 */
+const noConfig = path.join(root, "no-such-qqbot.json");
 mkdirSync(cwd, { recursive: true });
 console.log(`e2e(sdk) 目录：${root}`);
 
@@ -38,6 +41,7 @@ const proc = Bun.spawn(["omp", "--mode", "rpc", "--auto-approve"], {
 		QQBOT_APP_ID: APP_ID,
 		QQBOT_APP_SECRET: "fake-secret-e2e",
 		QQBOT_STATE_DIR: stateDir,
+		QQBOT_CONFIG_PATH: noConfig,
 	},
 	stdin: "pipe",
 	stdout: "pipe",
@@ -124,6 +128,7 @@ const bare = Bun.spawn(["omp", "--mode", "rpc", "--auto-approve"], {
 	env: {
 		...process.env,
 		QQBOT_STATE_DIR: bareState,
+		QQBOT_CONFIG_PATH: noConfig,
 		QQBOT_TRANSPORT: undefined,
 		QQBOT_APP_ID: undefined,
 		QQBOT_APP_SECRET: undefined,

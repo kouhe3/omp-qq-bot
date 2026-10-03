@@ -10,12 +10,13 @@
 	"scripts": {
 		"check": "bun x tsc --noEmit",
 		"test": "bun test",
-		"e2e": "bun run test/e2e-mock.ts && bun run test/e2e-slash.ts && bun run test/e2e-single-instance.ts && bun run test/e2e-reply-fallback.ts && bun run test/e2e-tool.ts && bun run test/e2e-tui.ts && bun run test/e2e-hub.ts && bun run test/e2e-sdk-guard.ts",
+		"e2e": "bun run test/e2e-mock.ts && bun run test/e2e-slash.ts && bun run test/e2e-single-instance.ts && bun run test/e2e-reply-fallback.ts && bun run test/e2e-tool.ts && bun run test/e2e-send.ts && bun run test/e2e-tui.ts && bun run test/e2e-hub.ts && bun run test/e2e-sdk-guard.ts",
 		"e2e:channel": "bun run test/e2e-mock.ts",
 		"e2e:slash": "bun run test/e2e-slash.ts",
 		"e2e:lock": "bun run test/e2e-single-instance.ts",
 		"e2e:fallback": "bun run test/e2e-reply-fallback.ts",
 		"e2e:tool": "bun run test/e2e-tool.ts",
+		"e2e:send": "bun run test/e2e-send.ts",
 		"e2e:tui": "bun run test/e2e-tui.ts",
 		"e2e:sdk-guard": "bun run test/e2e-sdk-guard.ts",
 		"e2e:hub": "bun run test/e2e-hub.ts"
