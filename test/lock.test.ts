@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -83,11 +83,29 @@ describe("acquireBotLock", () => {
 		expect(acquireBotLock({ file, logger: silentLogger, staleMs: 90_000 }).owned).toBe(false);
 	});
 
-	test("元数据损坏：按僵死接管", () => {
+	test("mkdir 完成但 meta 还没落盘（创建窗口）：不接管，也不删别人的锁", () => {
+		const file = tempLockDir();
+		// 模拟另一个进程刚抢到锁：目录在、meta.json 还没写出来。
+		mkdirSync(file, { recursive: true });
+		const lock = acquireBotLock({ file, logger: silentLogger });
+		expect(lock.owned).toBe(false);
+		expect(existsSync(file)).toBe(true);
+	});
+
+	test("元数据损坏但锁目录心跳新鲜（半写）：先不接管", () => {
 		const file = tempLockDir();
 		mkdirSync(file, { recursive: true });
 		writeFileSync(path.join(file, "meta.json"), "{ 不是 json", "utf8");
-		expect(acquireBotLock({ file, logger: silentLogger }).owned).toBe(true);
+		expect(acquireBotLock({ file, logger: silentLogger, staleMs: 90_000 }).owned).toBe(false);
+	});
+
+	test("元数据损坏且锁目录心跳超时：接管", () => {
+		const file = tempLockDir();
+		mkdirSync(file, { recursive: true });
+		writeFileSync(path.join(file, "meta.json"), "{ 不是 json", "utf8");
+		const old = new Date(Date.now() - 10 * 60_000);
+		utimesSync(file, old, old);
+		expect(acquireBotLock({ file, logger: silentLogger, staleMs: 90_000 }).owned).toBe(true);
 	});
 
 	test("别的机器持有（共享 agentDir）：不接管", () => {
@@ -120,6 +138,15 @@ describe("acquireBotLock", () => {
 		lock.touch();
 		const holder = JSON.parse(readFileSync(path.join(file, "meta.json"), "utf8")) as LockHolder;
 		expect(holder.updatedAt).toBe(now);
+	});
+
+	test("touch 顺带刷新锁目录 mtime（meta 读不到的旁观者靠它判心跳）", () => {
+		const file = tempLockDir();
+		const lock = acquireBotLock({ file, logger: silentLogger });
+		const old = new Date(Date.now() - 10 * 60_000);
+		utimesSync(file, old, old);
+		lock.touch();
+		expect(Date.now() - statSync(file).mtimeMs).toBeLessThan(5_000);
 	});
 });
 

@@ -9,10 +9,14 @@
  *
  * 实现：`<agentDir>/qqbot.lock/` 目录 + `meta.json`。
  * - 用 `mkdirSync` 的原子性决出唯一持有者（EEXIST = 已被占）；
- * - `meta.json` 记 pid / host / updatedAt，持有者按心跳刷新 updatedAt；
+ * - `meta.json` 记 pid / host / updatedAt，持有者按心跳刷新 updatedAt（同时刷新锁目录 mtime）；
  * - 接管条件：`QQBOT_FORCE=1`，或持有者 pid 已死，或 updatedAt 超时（进程被 SIGKILL）。
+ *
+ * 心跳兜底：`mkdir` 成功到 `meta.json` 落盘之间读不到持有者。此时不能判「元数据损坏 → 接管」，
+ * 否则两个进程会同时判定自己赢（各自连网关、各自回消息；e2e:lock 撞到过）。读不到 meta 时
+ * 用**锁目录 mtime** 当心跳：创建者刚 mkdir 完 → 新鲜 → 不接管；真的坏了（目录也旧）→ 超时后接管。
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { QqLogger } from "./log";
@@ -62,7 +66,7 @@ function isProcessAlive(pid: number): boolean {
 	}
 }
 
-/** 读出持有者信息；文件缺失/半写坏掉都返回 undefined（调用方按僵死处理）。 */
+/** 读出持有者信息；文件缺失/半写坏掉都返回 undefined（调用方改用锁目录 mtime 兜底判心跳）。 */
 function readHolder(metaPath: string): LockHolder | undefined {
 	let parsed: unknown;
 	try {
@@ -78,9 +82,20 @@ function readHolder(metaPath: string): LockHolder | undefined {
 	return { pid: parsed.pid, host: parsed.host, startedAt, updatedAt };
 }
 
+/** 锁目录 mtime：`meta.json` 读不到时的兜底心跳（创建者 mkdir 完就有，持有者 touch 时刷新）。 */
+function dirHeartbeat(file: string): number | undefined {
+	try {
+		return statSync(file).mtimeMs;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * 只读看一眼：锁现在被谁**有效**持有（没人 / 持有者进程已死 / 心跳超时 → undefined）。
- * 判定口径与 {@link acquireBotLock} 一致，但不写文件系统——给状态栏轮询用。
+ * 只看 `meta.json`，不写文件系统、也不做兜底等待（给状态栏轮询用，10s 一次，不能阻塞）。
+ * 因此它与 {@link acquireBotLock} 的接管判定**有一处不同**：meta 读不到时这里如实回
+ * 「没有有效持有者」，而 acquire 会用锁目录 mtime 兜底、先不接管（见文件头）。
  */
 export function peekBotLock(options: Omit<AcquireLockOptions, "logger" | "force">): LockHolder | undefined {
 	const now = options.now ?? (() => Date.now());
@@ -134,10 +149,23 @@ export function acquireBotLock(options: AcquireLockOptions): BotLock {
 
 	const sameHost = existing === undefined || existing.host === hostname;
 	const dead = existing !== undefined && sameHost && !isProcessAlive(existing.pid);
-	const expired = existing !== undefined && sameHost && now() - existing.updatedAt > staleMs;
-	if (options.force || existing === undefined || dead || expired) {
+	// meta 读不到就拿锁目录 mtime 当心跳：创建窗口内（新鲜）不接管，真坏了（旧）才接管。
+	const heartbeat = existing?.updatedAt ?? dirHeartbeat(file);
+	// 别的机器持有的（共享 agentDir）永远不按超时接管：我们查不到它的进程，也无从刷心跳。
+	const expired = sameHost && heartbeat !== undefined && now() - heartbeat > staleMs;
+	// 连锁目录都 stat 不到（刚被 release 掉）：按不可读处理，直接抢。
+	const unreadable = heartbeat === undefined;
+	if (options.force || dead || expired || unreadable) {
 		logger.warn("接管 QQ 单实例锁", {
-			reason: options.force ? "force" : existing === undefined ? "元数据不可读" : dead ? "持有者进程已退出" : "心跳超时",
+			reason: options.force
+				? "force"
+				: dead
+					? "持有者进程已退出"
+					: existing === undefined
+						? unreadable
+							? "锁目录不可读"
+							: "元数据不可读且目录心跳超时"
+						: "心跳超时",
 			holder: existing ? `${existing.pid}@${existing.host}` : "unknown",
 		});
 		rmSync(file, { recursive: true, force: true });
@@ -155,6 +183,9 @@ export function acquireBotLock(options: AcquireLockOptions): BotLock {
 				if (!held) return;
 				try {
 					write(startedAt);
+					// 顺带刷新锁目录 mtime：meta 读不到的旁观者靠它判我们是否还活着。
+					const stamp = new Date(now());
+					utimesSync(file, stamp, stamp);
 				} catch (error) {
 					logger.warn("QQ 单实例锁心跳写入失败", { error: error instanceof Error ? error.message : String(error) });
 				}
