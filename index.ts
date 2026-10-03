@@ -13,6 +13,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createHostSink } from "./src/bridge";
 import { QqChannel } from "./src/channel";
+import { pickReference, referenceCandidates, splitVerb } from "./src/command-args";
 import { parseSlash, SlashRouter } from "./src/commands";
 import { loadConfig, type QqBotConfig } from "./src/config";
 import { acquireBotLock, peekBotLock, type BotLock } from "./src/lock";
@@ -39,6 +40,7 @@ const QQ_HELP = [
 	"- connect / disconnect：本会话接管或交出 QQ 渠道",
 	"- list：已知 QQ 会话（id / 别名 / 最近活跃；工具里同名 action）",
 	"- log <peer> [条数]：最近的完整消息记录",
+	"- send <peer> <正文>：以宿主身份发一条文本（正文保留换行/缩进；daemon/运维用，模型侧照旧用 write 或 qq 工具）",
 	"- alias <peer> <名字>：给会话起人话名",
 	"- allow <peer|openid|clear>：谁能用 QQ 侧命令",
 	"- panel：注册/复用 QQ 指令面板",
@@ -502,14 +504,18 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerTool(defineQqTool(pi, deps));
 
 	pi.registerCommand("qq", {
-		description: "QQ 渠道：status | connect | disconnect | list | log <peer> [条数] | alias <peer> <名字> | allow <peer|openid|clear> | panel | restart（/qq help 看全部）",
+		description: "QQ 渠道：status | connect | disconnect | list | log <peer> [条数] | send <peer> <正文> | alias <peer> <名字> | allow <peer|openid|clear> | panel | restart（/qq help 看全部）",
 		handler: async (args, ctx) => {
 			const current = runtime;
 			if (!current) {
 				ctx.ui.notify("QQ 渠道未初始化（当前不是主会话）", "warning");
 				return;
 			}
-			const [verb = "status", ...rest] = args.trim().split(/\s+/);
+			// 余量按**原样**交给各分支：`/qq send` 的正文是任意文本，换行/缩进不能丢
+			// （宿主给的就是原样余量，见 src/command-args.ts）。
+			const { verb: rawVerb, restRaw } = splitVerb(args);
+			const verb = rawVerb || "status";
+			const rest = restRaw ? restRaw.split(/\s+/) : [];
 			const notify = (text: string, type: "info" | "warning" | "error" = "info"): void => ctx.ui.notify(text, type);
 			if (verb === "help" || verb === "?") {
 				notify(QQ_HELP);
@@ -557,15 +563,47 @@ export default function (pi: ExtensionAPI): void {
 				notify(formatTranscriptDigest(current.transcripts.tail(peer.id, limit), file));
 				return;
 			}
-			if (verb === "alias") {
-				const [reference, ...nameParts] = rest;
-				const peer = reference ? current.peers.resolve(reference) : undefined;
-				if (!peer) {
-					notify(`找不到 QQ 会话：${reference ?? "(缺参数)"}`, "warning");
+			if (verb === "send") {
+				// 宿主/运维的显式发送入口：`omp --mode rpc` 里 `prompt("/qq send <peer> 正文")` 就能用，
+				// 模型侧照旧走 `write agent://<peer>` 或 `qq` 工具（这条不占模型轮次）。
+				// 引用允许含空格的别名：候选按长度递增逐个试，最短命中当引用，其余全是正文。
+				const candidates = referenceCandidates(restRaw);
+				const picked = pickReference(candidates, reference => current.peers.resolve(reference));
+				if (!picked) {
+					notify(
+						`找不到 QQ 会话：${candidates[0]?.reference ?? "(缺参数)"}\n用法：/qq send <peer|openid|别名> <正文>`,
+						"warning",
+					);
 					return;
 				}
-				current.peers.alias(peer.id, nameParts.join(" "));
-				notify(`已把 ${peer.id} 标记为「${nameParts.join(" ")}」`);
+				const peer = picked.target;
+				const body = picked.body;
+				if (!body) {
+					notify(`用法：/qq send ${peer.id} <正文>`, "warning");
+					return;
+				}
+				if (!current.channel.status().running) {
+					notify("QQ 渠道未运行（/qq connect）", "warning");
+					return;
+				}
+				try {
+					await current.channel.sendText(peer, body);
+					notify(`已发送到 ${peer.id}（${body.length} 字符）`);
+				} catch (error) {
+					notify(`发送失败：${error instanceof Error ? error.message : String(error)}`, "error");
+				}
+				return;
+			}
+			if (verb === "alias") {
+				// 引用与 `send` 同一套：允许含空格的别名，命中之后的余量就是新名字。
+				const candidates = referenceCandidates(restRaw);
+				const picked = pickReference(candidates, reference => current.peers.resolve(reference));
+				if (!picked) {
+					notify(`找不到 QQ 会话：${candidates[0]?.reference ?? "(缺参数)"}`, "warning");
+					return;
+				}
+				current.peers.alias(picked.target.id, picked.body);
+				notify(`已把 ${picked.target.id} 标记为「${picked.body}」`);
 				return;
 			}
 			if (verb === "restart") {
