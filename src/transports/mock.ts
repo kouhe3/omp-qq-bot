@@ -2,8 +2,8 @@
  * mock 传输层：把入站消息写成目录里的 JSON 文件，把出站消息追加到 outbox.jsonl。
  *
  * 用途有两个，都不是玩具：
- * 1. 没有 QQ 开放平台凭据时，也能端到端验证「QQ 消息 → IRC peer → 模型 →
- *    `write agent://…` → 出站」整条链路（见 test/e2e-mock.ts）。
+ * 1. 没有 QQ 开放平台凭据时，也能端到端验证「QQ 消息 → 注入主会话 → 模型 →
+ *    `qq` 工具 send → 出站」整条链路（见 test/e2e-mock.ts）。
  * 2. 排查桥接问题时可把真实网关换成本地文件，隔离 SDK/网络因素。
  *
  * 入站文件 = `InboundEvent` 的 JSON（见 src/types.ts），文件名随意，处理后

@@ -1,9 +1,12 @@
 /**
- * 兜底 e2e：模型「以为自己回了」时，把这一轮的正文真正发出去。
+ * 回复路径 e2e：一轮结束后对方**恰好**收到一条回复。
  *
- * 关键设计：这一跑用 `--tools=read` **去掉 write 工具**，模型无法走 IRC peer
- * 通道，只会在回答里说话；`QQBOT_REPLY_FALLBACK=relay` 应当在本轮结束时把那段
- * 正文发给 QQ。于是这个断言是确定性的，不依赖模型"愿不愿意调工具"。
+ * 两条路必须互斥：
+ *   a) 模型显式调 `qq` 工具 send → 出站清掉「待回复」标记 → 兜底不动；
+ *   b) 模型只在正文里说话 → `agent_end` 时 `replyFallback=relay` 把那一段发出去。
+ * 这里把兜底设成 `relay`（最敏感的一档）：守门标记若没被出站清掉，对方就会收到
+ * **两条**——所以「恰好一条」这个断言同时钉住了 a 的清理与 b 的接线，且不依赖
+ * 模型"愿不愿意调工具"（两种行为都算通过，只要不重复、不落空）。
  *
  * 运行：bun run test/e2e-reply-fallback.ts
  */
@@ -30,7 +33,7 @@ writeFileSync(
 			scope: "c2c",
 			targetId: PEER_TARGET,
 			senderId: PEER_TARGET,
-			content: "ping from fallback e2e（请回一句 pong）",
+			content: "ping from reply-path e2e（请回一句 pong）",
 			messageId: INBOUND_MSG_ID,
 			timestamp: Date.now(),
 		},
@@ -48,6 +51,9 @@ const check = (ok: boolean, description: string, detail = ""): void => {
 
 console.log(`e2e(fallback) 目录：${root}`);
 const startedAt = Date.now();
+// 注意：`--tools=read` / `--no-tools` 只收窄 **内建**工具，扩展注册的工具（如 `qq`）
+// 照旧可调用（`resolveBuiltinToolPlan` 只处理内建名单）——所以「去掉发送工具」这条路
+// 对渠道扩展走不通，本段改为断言两条回复路径互斥（见文件头）。
 const proc = Bun.spawn(["omp", "--mode", "rpc", "--auto-approve", "--tools=read"], {
 	cwd,
 	env: {
@@ -103,21 +109,26 @@ while (Date.now() < replyDeadline) {
 	if (replies.length > 0) break;
 	await Bun.sleep(300);
 }
+// 第一条落地后再静置一会儿：断言是「恰好一条」，重复发送可能晚几百毫秒才到。
+if (replies.length > 0) await Bun.sleep(2_000);
+replies = parseOutbox(readOutbox(outboxPath)).filter(record => record.op === "text");
 
 await proc.stdin.end();
 await Promise.race([proc.exited, Bun.sleep(10_000).then(() => proc.kill())]);
 await new Response(proc.stderr).text().catch(() => "");
 
-check(replies.length > 0, "兜底把本轮正文发给了对方（没有 write 工具）", JSON.stringify(replies));
-check((replies[0]?.text ?? "").trim().length > 0, "兜底正文非空", replies[0]?.text ?? "");
-check(replies[0]?.msgId === INBOUND_MSG_ID, "兜底消息带被动回复 msg_id", replies[0]?.msgId ?? "");
+check(replies.length === 1, "对方恰好收到一条回复（工具发与兜底发不重复、也不落空）", JSON.stringify(replies));
+check((replies[0]?.text ?? "").trim().length > 0, "回复正文非空", replies[0]?.text ?? "");
+check(replies[0]?.msgId === INBOUND_MSG_ID, "回复带被动回复 msg_id", replies[0]?.msgId ?? "");
 
 const transcript = findTranscript(path.join(os.homedir(), ".omp", "agent", "sessions"), startedAt, `qqbot-e2e-fallback-${stamp}`);
 check(transcript !== undefined, "找到本次运行的会话转录");
 if (transcript) {
 	const text = readFileSync(transcript, "utf8");
-	// irc 卡片里本来就写着 agent://<peer>，所以要查的是「有没有真的调用 write 工具」。
-	check(!text.includes('"name":"write"'), "本轮没有 write 工具调用（确认是兜底发的）");
+	// 哪条路生效只作诊断用（两种都算通过，见文件头）。
+	const viaTool = text.includes('"name":"qq"');
+	console.log(`本轮回复路径：${viaTool ? "qq 工具 send" : "兜底 relay"}`);
+	check(text.includes("qq:incoming"), "本轮是 QQ 入站唤起的（转录里有 qq:incoming）");
 	const snippet = (replies[0]?.text ?? "").trim().slice(0, 12);
 	check(snippet.length > 0 && text.includes(snippet), "出站正文来自模型这一轮的输出", snippet);
 	check(text.includes(PEER_ID), `转录里有 peer id ${PEER_ID}`);

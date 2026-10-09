@@ -2,12 +2,11 @@
  * 「模型以为自己回了、其实没回」的兜底。
  *
  * 为什么需要：QQ 不是 mailbox——入站是事件、出站必须显式调用发送 API。模型对
- * IRC/peer 场景的惯例却是"把答案写在自己的输出里"，宿主对 **主 agent** 不做任何
- * 代发（`prompts/system/irc-incoming.md`：No one replies on your behalf），于是
- * 一轮跑完、对方什么都没收到，而模型以为自己答了。
+ * 渠道场景的惯例却是"把答案写在自己的输出里"，而宿主对 **主 agent** 不做任何代发
+ * （`pi.sendMessage` 只是把入站消息放进上下文），于是这一轮跑完、对方什么都没收到，
+ * 而模型以为自己答了。
  *
- * 这里的做法与宿主对子 agent 的 wake-relay 同构：一轮结束时检查「有入站、却没有任何
- * 出站」的 peer，然后按配置兜底：
+ * 这里的做法：一轮结束时检查「有入站、却没有任何出站」的 peer，然后按配置兜底：
  * - `remind`（默认）：注入一条 aside 提醒（同一个入站只提醒一次，避免 ping-pong）；
  * - `relay`：直接把该轮最后一段助手文本发给对方（对方永远不至于收不到话）；
  * - `off`：只记日志。
@@ -182,7 +181,7 @@ export async function runReplyFallback(
 	const peers = due.map(entry => `\`${entry.peerId}\``).join("、");
 	deps.notify(
 		`${peers} 还在等你回话，而这一轮没有任何内容发出去（你以为答了，对方其实没收到）。\n` +
-			`请用 write（path: "agent://<peer id>"）把答复发出去；确实不需要回复时明说理由再结束。`,
+			`请用 qq 工具（{"action":"send","peer":"<peer id>","text":"<正文>"}）把答复发出去；确实不需要回复时明说理由再结束。`,
 	);
 	return "reminded";
 }

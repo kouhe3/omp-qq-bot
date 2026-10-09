@@ -1,14 +1,16 @@
 /**
- * 入站 QQ 消息 → IRC 消息正文。
+ * 入站 QQ 消息 → 注入宿主会话的正文。
  *
- * 正文会被宿主渲染成 `irc:incoming` 卡片，并由 irc-incoming 模板提示模型
- * 用 `write agent://<from>` 回复；因此这里只需要把「谁说的、说了什么、
- * 引用了什么、带了什么附件、群里前文是什么」讲清楚。
+ * 这段正文既是模型看到的 `qq:incoming` 消息内容，也是人在 TUI 里看到的卡片正文，
+ * 因此只讲清楚「谁说的、说了什么、引用了什么、带了什么附件、群里前文是什么」，
+ * 并**明确给出回复方式**（渠道没有代发：模型必须显式调用 `qq` 工具，见
+ * src/reply-guard.ts 的兜底）。净化（`stripControl`）在注入边界做一次，
+ * 见 src/bridge.ts：这里的输出会进不做转义的 TUI 文本组件。
  */
-import { shortenId } from "./peer-id";
+import { encodePeerId, shortenId } from "./peer-id";
 import type { InboundEvent } from "./types";
 
-/** 单条 IRC 正文上限；超出截断并注明，避免长文把上下文吃光。 */
+/** 正文上限；超出截断并注明，避免长文把上下文吃光。 */
 const MAX_BODY_CHARS = 8_000;
 
 export function formatInboundBody(event: InboundEvent, maxHistory: number): string {
@@ -43,5 +45,8 @@ export function formatInboundBody(event: InboundEvent, maxHistory: number): stri
 	}
 
 	const body = lines.join("\n").trim();
-	return body.length <= MAX_BODY_CHARS ? body : `${body.slice(0, MAX_BODY_CHARS)}\n…（内容过长已截断）`;
+	const bounded = body.length <= MAX_BODY_CHARS ? body : `${body.slice(0, MAX_BODY_CHARS)}\n…（内容过长已截断）`;
+	// 回复指引放在最后：正文可能被截断，指引不能。
+	const peerRef = encodePeerId(event.scope, event.targetId);
+	return `${bounded}\n\n回复：qq 工具 {"action":"send","peer":"${peerRef}","text":"<正文>"}`;
 }

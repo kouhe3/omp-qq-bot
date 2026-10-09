@@ -1,8 +1,13 @@
 /**
- * omp 扩展入口：把 QQ 私聊/群聊接成 IRC 风格 peer。
+ * omp 扩展入口：把 QQ 私聊/群聊接成一条独立的渠道。
  *
  * 装配顺序（凭据/依赖都在这里注入，核心模块不碰宿主）：
- *   config → PeerDirectory(注册 peer 替身) → transport(SDK 或 mock) → QqChannel
+ *   config → PeerDirectory(会话目录) → transport(SDK 或 mock) → QqChannel
+ *
+ * 与宿主之间只有两个面：
+ *   入站：`pi.sendMessage(..., { deliverAs: "aside", triggerTurn: true })`（src/bridge.ts）
+ *   出站：`qq` 工具与 `/qq send` 命令（QQ 会话不是 omp 子会话，不注册进 AgentRegistry）
+ *
  * 生命周期：主会话 session_start 启动，session_shutdown 停止并落盘 peer 列表；
  * 子会话（task/`/tan`）不重复启动——QQ 机器人是进程级单例。
  *
@@ -11,14 +16,14 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { createHostSink } from "./src/bridge";
+import { createHostSink, type InboundInjector } from "./src/bridge";
 import { QqChannel } from "./src/channel";
 import { pickReference, referenceCandidates, splitVerb } from "./src/command-args";
 import { parseSlash, SlashRouter } from "./src/commands";
 import { loadConfig, type QqBotConfig } from "./src/config";
 import { acquireBotLock, peekBotLock, type BotLock } from "./src/lock";
 import type { QqLogger } from "./src/log";
-import { describePeer, PeerDirectory, type PeerRecord, type PeerRegistry } from "./src/peers";
+import { describePeer, PeerDirectory, type PeerRecord } from "./src/peers";
 import type { QqTimers } from "./src/channel";
 import { ensureCommandPanel, type PanelInstallResult } from "./src/panels";
 import { DEFAULT_CHANNEL_TIMEOUTS, withTimeout } from "./src/timeout";
@@ -40,7 +45,7 @@ const QQ_HELP = [
 	"- connect / disconnect：本会话接管或交出 QQ 渠道",
 	"- list：已知 QQ 会话（id / 别名 / 最近活跃；工具里同名 action）",
 	"- log <peer> [条数]：最近的完整消息记录",
-	"- send <peer> <正文>：以宿主身份发一条文本（正文保留换行/缩进；daemon/运维用，模型侧照旧用 write 或 qq 工具）",
+	"- send <peer> <正文>：以宿主身份发一条文本（正文保留换行/缩进；daemon/运维用，模型侧用 qq 工具）",
 	"- alias <peer> <名字>：给会话起人话名",
 	"- allow <peer|openid|clear>：谁能用 QQ 侧命令",
 	"- panel：注册/复用 QQ 指令面板",
@@ -69,6 +74,11 @@ interface QqRuntime {
 	statusTimer?: Timer;
 	/** 宿主托管定时器（captured at session_start）。 */
 	timers: QqTimers;
+	/**
+	 * 入站注入面。扩展工厂会被每个会话重新绑定（进程级单例只保留第一份 runtime），
+	 * 所以这里存的是**可变**对象：每次主会话 session_start 换代成当前的 `pi`。
+	 */
+	inject: InboundInjector;
 	/** 每个 peer 的 jsonl 转录（`/qq log` 与 Hub 的转录视图共用）。 */
 	transcripts: PeerTranscripts;
 	/** 最近一次启动/连接失败；状态栏优先展示，成功后清空。 */
@@ -88,16 +98,21 @@ interface HostControlSession {
 	getContextUsage?(): unknown;
 }
 
+/**
+ * 主会话 registry 的结构子集：只要 `get(主会话 id).session`。
+ * 真实 `AgentRegistry` 天然满足它（`session` 声明为 `AgentSession | null`，
+ * 赋值给 `unknown` 无需断言），session 的成员再由 hostSession() 逐项收窄。
+ */
+interface MainSessionRegistry {
+	get(id: string): { session?: unknown } | undefined;
+}
+
 function writePeers(target: QqRuntime, snapshot: unknown): void {
 	try {
 		writeFileSync(target.peerFile, JSON.stringify(snapshot, null, "\t"), "utf8");
 	} catch (error) {
 		target.logger.warn("QQ peer 列表落盘失败", { error: error instanceof Error ? error.message : String(error) });
 	}
-}
-
-function savePeers(target: QqRuntime): void {
-	writePeers(target, target.peers.serialize());
 }
 
 function restorePeers(target: QqRuntime): void {
@@ -119,9 +134,9 @@ function ensureRuntime(pi: ExtensionAPI, ctx: ExtensionContext): QqRuntime {
 	const notes: string[] = [];
 	const { config } = loadConfig(pi.pi.getAgentDir(), { notes });
 	const logger: QqLogger = pi.logger;
-	// AgentRegistry 满足 PeerRegistry 的结构子集（get/register/unregister）；
-	// 类型层面两个模块无法互推，理由充分的断言集中在这一行。
-	const registry = pi.pi.AgentRegistry.global() as unknown as PeerRegistry;
+	// QQ 会话不注册进 registry（见 src/peers.ts 顶部）。这里只用它的一格：
+	// 主会话对象，供 `/stop`/`/compact`/`/usage` 做原生代理；其它成员由 hostSession() 结构收窄。
+	const registry: MainSessionRegistry = pi.pi.AgentRegistry.global();
 	const mainAgentId = pi.pi.MAIN_AGENT_ID;
 	// 状态目录默认就是 agentDir；QQBOT_STATE_DIR 可指到别处（多份实例/测试隔离）。
 	const peerFile = path.join(config.stateDir, PEER_FILENAME);
@@ -138,20 +153,15 @@ function ensureRuntime(pi: ExtensionAPI, ctx: ExtensionContext): QqRuntime {
 	const ui: StatusUiHost = ctx.ui;
 
 	let channel: QqChannel | undefined;
-	// 每个 peer 一份 jsonl 转录：Agent Hub 的转录视图（Enter）据此显示完整消息。
+	/** 入站注入口（见 QqRuntime.inject 的注释）：对象不变，方法每次 session_start 换代。 */
+	const inject: InboundInjector = { sendMessage: (message, options) => pi.sendMessage(message, options) };
+	// 每个 peer 一份 jsonl 转录：`/qq log`（人）与 `qq log`（模型）都读它，正文不截断。
 	const transcripts = new PeerTranscripts(path.join(config.stateDir, "qqbot-transcripts"), logger);
 	const peers = new PeerDirectory({
-		registry,
-		mainAgentId,
-		transcriptPath: peerId => transcripts.pathFor(peerId),
-		send: async (peer, text) => {
-			if (!channel) throw new Error("QQ 渠道未启动");
-			await channel.sendText(peer, text);
-		},
 		limit: config.peerLimit,
 		onChange: () => {
 			// 非持有者不写 peer 文件：两个进程同时写会互相覆盖。
-			if (runtime?.lock?.owned) savePeers(runtime);
+			if (runtime?.lock?.owned) writePeers(runtime, runtime.peers.serialize());
 			// 状态栏上的「N 会话」跟着 peer 表实时走（新会话/别名/清理都会触发）。
 			if (runtime) updateStatus(ui, runtime);
 		},
@@ -223,7 +233,7 @@ function ensureRuntime(pi: ExtensionAPI, ctx: ExtensionContext): QqRuntime {
 		const outcome = await channel.handleInbound(event);
 		logger.debug?.("QQ 入站处理完成", { outcome, scope: event.scope });
 		// 投给模型了，就登记「对方在等回复」；命令类入站由命令自己回。
-		if (outcome === "delivered" || outcome === "queued") {
+		if (outcome === "delivered") {
 			guard.markAwaitingReply(encodePeerId(event.scope, event.targetId), event.messageId);
 			if (runtime) updateStatus(ui, runtime);
 		}
@@ -267,7 +277,8 @@ function ensureRuntime(pi: ExtensionAPI, ctx: ExtensionContext): QqRuntime {
 		config,
 		transport,
 		peers,
-		deliver: createHostSink({ registry, mainAgentId, logger }),
+		// 入站投递与宿主 handler 无关（fire-and-forget），但注入口要跟着当前会话换代。
+		deliver: createHostSink({ inject, logger }),
 		logger,
 		timers,
 		intercept,
@@ -286,6 +297,7 @@ function ensureRuntime(pi: ExtensionAPI, ctx: ExtensionContext): QqRuntime {
 		guard,
 		ui,
 		timers,
+		inject,
 		transcripts,
 		started: false,
 	};
@@ -365,7 +377,6 @@ async function connectQq(target: QqRuntime): Promise<string> {
 	target.heartbeat ??= target.timers.setInterval(() => target.lock?.touch(), 20_000);
 	try {
 		await target.channel.start();
-		await target.channel.flushPending();
 	} catch (error) {
 		target.started = false;
 		target.failed = error instanceof Error ? error.message : String(error);
@@ -542,7 +553,7 @@ export default function (pi: ExtensionAPI): void {
 				return;
 			}
 			if (verb === "log") {
-				// 人要看**完整**消息时的直接入口：主会话的 irc 卡片正文有 8000 字符上限。
+				// 人要看**完整**消息时的直接入口：注入到主会话的卡片正文有 8000 字符上限。
 				// 末尾的纯数字 token 当条数，其余当作 peer 引用（别名里可以有空格）。
 				const last = rest[rest.length - 1];
 				const tail = last !== undefined && /^\d+$/.test(last) ? rest.slice(0, -1) : rest;
@@ -565,7 +576,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 			if (verb === "send") {
 				// 宿主/运维的显式发送入口：`omp --mode rpc` 里 `prompt("/qq send <peer> 正文")` 就能用，
-				// 模型侧照旧走 `write agent://<peer>` 或 `qq` 工具（这条不占模型轮次）。
+				// 模型侧走 `qq` 工具（这条不占模型轮次）。
 				// 引用允许含空格的别名：候选按长度递增逐个试，最短命中当引用，其余全是正文。
 				const candidates = referenceCandidates(restRaw);
 				const picked = pickReference(candidates, reference => current.peers.resolve(reference));
@@ -662,6 +673,8 @@ export default function (pi: ExtensionAPI): void {
 		// 只有主会话拥有 QQ 机器人；子会话共享同一个进程级 runtime。
 		if (ctx.agent.kind !== "main") return;
 		const current = ensureRuntime(pi, ctx);
+		// 宿主会把扩展工厂重新绑定到新会话（runtime 仍是同一份）：入站注入要落到当前会话。
+		current.inject.sendMessage = (message, options) => pi.sendMessage(message, options);
 		if (current.started) {
 			updateStatus(current.ui, current);
 			return;
@@ -687,12 +700,6 @@ export default function (pi: ExtensionAPI): void {
 		await dispatchReplyFallback(pi, current, lastAssistantText(event.messages ?? []));
 	});
 
-	pi.on("agent_start", (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
-		// 宿主主会话刚进入可投递状态：把启动/切换窗口里暂存的消息补上。
-		void runtime?.channel.flushPending();
-	});
-
 	pi.on("session_shutdown", async (_event, ctx) => {
 		if (ctx.agent.kind !== "main") return;
 		const current = runtime;
@@ -712,9 +719,8 @@ export default function (pi: ExtensionAPI): void {
 		} catch (error) {
 			current.logger.warn("QQ 渠道停止失败", { error: error instanceof Error ? error.message : String(error) });
 		}
-		// 先取快照再注销：peer 替身属于本次进程的 registry，退出前要摘掉，
-		// 但磁盘上要留住它们，下次会话才能继续 write agent://<peer>。
-		// 同上：只有持有者写——否则未配凭据 / 只旁观的会话退出时会用空表覆盖真表。
+		// 退出前把会话目录留到磁盘上，下次会话（接手的那一个）还能用同一批 id/别名
+		// 与 `lastMsgId`。只有持有者写——否则未配凭据 / 只旁观的会话退出时会用空表覆盖真表。
 		if (current.lock?.owned) writePeers(current, current.peers.serialize());
 		current.peers.clear();
 		current.lock?.release();

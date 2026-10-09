@@ -4,7 +4,7 @@
  * 断言：
  *   1. outbox 里有回给该 peer 的文本，且带上被动回复 msg_id；
  *   2. RPC 事件流里没有 turn_start/agent_end（命令被拦截，没进模型）；
- *   3. 会话转录里没有 irc:incoming（消息没有注入上下文）。
+ *   3. 会话转录里没有 qq:incoming（消息没有注入上下文）。
  *
  * 运行：bun run test/e2e-slash.ts
  */
@@ -108,13 +108,13 @@ check(!eventTypes.includes("turn_start"), "没有启动模型轮次（命令被�
 const transcript = findTranscript(path.join(os.homedir(), ".omp", "agent", "sessions"), startedAt, `qqbot-e2e-slash-${stamp}`);
 if (transcript) {
 	const text = readFileSync(transcript, "utf8");
-	check(!text.includes("irc:incoming"), "命令没有注入上下文（无 irc:incoming 卡片）");
+	check(!text.includes("qq:incoming"), "命令没有注入上下文（无 qq:incoming 卡片）");
 } else {
 	// 本轮没有任何模型轮次，RPC 会话不落盘——这本身就是「命令没进模型」的证据。
 	check(true, "没有会话转录（本轮没有模型轮次）");
 }
 
-// 命令也应当把会话登记成 peer，后续才能 write agent://<peer>。
+// 命令也应当把会话登记下来，后续才能用 qq 工具回它。
 const peersFile = path.join(stateDir, "qqbot-peers.json");
 const peersRaw = readOutbox(peersFile);
 check(peersRaw.includes(PEER_ID), `peer 已登记并落盘（${PEER_ID}）`, peersRaw.replace(/\s+/g, " "));

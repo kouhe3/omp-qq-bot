@@ -1,81 +1,19 @@
 /**
- * QQ 会话在 omp AgentRegistry 里的 peer 替身。
+ * 已知 QQ 会话目录（内存表 + 落盘快照）。
  *
- * 设计要点（见 README「为什么是鸭子类型」）：
- * - 每个 QQ 会话（私聊对象 / 群）注册一个 `kind: "sub"`、`status: "idle"` 的 ref，
- *   于是它出现在模型可见的 `history://` / `proc://` roster 里，模型可以
- *   `write agent://<id>` 直接回话（宿主 IrcBus 会调用 ref.session.deliverIrcMessage）。
- * - `deliverIrcMessage` 是唯一真实入口：收到内容就发到 QQ，并回 "injected"。
- * - 系统对 ref.session 的其它访问要么可选链，要么被 `status === "running"` 挡住，
- *   idle + 下面这个替身面足够（README 列了逐个调用点）。
+ * QQ 会话**不是** omp 的子会话，也不注册进 AgentRegistry：上游的 IRC peer 面
+ * 是给 omp 内部 agent 之间通信用，不是给外部渠道准备的（拿它当渠道端点会踩
+ * IrcBus 广播、Agent Hub 聚焦、`history://` 语义等一堆不是为渠道设计的路径）。
+ * 渠道进出全部走自己的门面：入站 → 主会话 `pi.sendMessage`，出站 → `qq` 工具 /
+ * `/qq send` 命令。
+ *
+ * 于是这个目录只做三件事：
+ * - 记住「见过哪些会话」（openid、别名、最近一条入站消息 id 用于 QQ 被动回复窗口）；
+ * - 把引用（peer id / openid / 别名）解析回会话，供工具与命令使用；
+ * - 快照进 `<stateDir>/qqbot-peers.json`，进程重启后 id 与别名不变。
  */
-import type { AgentRegistry } from "@oh-my-pi/pi-coding-agent";
 import { defaultDisplayName, encodePeerId } from "./peer-id";
 import type { InboundEvent, PeerScope } from "./types";
-
-/** 宿主对 peer 会话替身实际会触碰的面。 */
-export interface PeerSessionAdapter {
-	/** 宿主用它判断 peer 是否在跑（`AgentRegistry.isRunning`）——QQ peer 恒为 false。 */
-	readonly isStreaming: false;
-	/** `history://<id>` 读 transcript 时取它。 */
-	readonly messages: readonly unknown[];
-	/** IrcBus 出站投递入口。 */
-	deliverIrcMessage(message: { from: string; to: string; body: string }): Promise<"injected">;
-	/** `wait`/`inbox` 的缓冲区；QQ 消息直接进上下文，不留缓冲。 */
-	drainPendingIrcInboxMessages(): never[];
-	/** 显式 kill（proc://）时的收尾：注销 peer。 */
-	dispose(): Promise<void>;
-	/**
-	 * Hub 聚焦入口（`session-focus-controller#attach` 第一件事就是 `target.subscribe()`）。
-	 *
-	 * 这里是**故意抛错**的：替身不是真实 AgentSession，而聚焦路径会一路读
-	 * `statusLine.setSession`、`agent.getPendingToolResults` 等一大票真实成员——
-	 * 放过去就是 `undefined is not an object` 崩溃（用户报过）。抛可读错误让宿主
-	 * 退回主会话并把这句话显示出来（`input-controller#focusResolvedAgent` 的 catch）。
-	 */
-	subscribe(): () => void;
-	/**
-	 * 聚焦路径在 `target.subscribe()` **之前**就会走这段：
-	 * `#attach` → `resetTranscriptAnchors()` → `#seedHeldCompletionsFromPendingResults()`
-	 * → `viewSession.agent.getPendingToolResults()`（event-controller.ts:817）。
-	 * 所以这里也要挡住——两个成员名都留着：HEAD 叫 `n()`，发布的 18.4.x 叫
-	 * `getPendingToolResults()`，只挡一个就会在另一个版本上崩。
-	 */
-	agent: Record<string, () => never>;
-}
-
-/** Hub 聚焦 QQ peer 时的统一说明（替身不是真实 AgentSession，见 PeerSessionAdapter）。 */
-function refusal(peerId: string): Error {
-	return new Error(`QQ 会话 ${peerId} 是外部渠道端点，不是可查看的 omp 子会话（用 /qq status 看连接状态）`);
-}
-
-/** AgentRegistry 的结构子集，便于测试注入假实现。 */
-export interface PeerRegistry {
-	get(id: string): { id: string; displayName?: string; status?: string; session?: unknown } | undefined;
-	register(input: {
-		id: string;
-		displayName: string;
-		kind: "sub";
-		parentId?: string;
-		status?: "idle";
-		session: unknown;
-		sessionFile?: string | null;
-		/**
-		 * 声明「这是外部渠道端点，无可聚焦的实时会话」（见 README §6.5）。
-		 * omp ≤18.4.4 的 `AgentRegistry.register` 逐字段拷贝，认不得这个键 → 直接丢弃，
-		 * 所以在旧宿主上无副作用；支持它的宿主会把 Hub 的 `⏎` 走转录视图而不是
-		 * `focusAgentSession`。
-		 */
-		transcriptOnly?: boolean;
-		activity?: string;
-		createdAt?: number;
-		lastActivity?: number;
-	}): unknown;
-	unregister(id: string, expected?: unknown): boolean;
-}
-
-/** 真实 AgentRegistry 满足上面的结构（构造处一次带注释的断言）。 */
-export type RealPeerRegistry = AgentRegistry;
 
 export interface PeerRecord {
 	id: string;
@@ -103,16 +41,6 @@ export function describePeer(peer: PeerRecord): string {
 }
 
 export interface PeerDirectoryOptions {
-	registry: PeerRegistry;
-	/**
-	 * 该 peer 的转录文件路径（挂到 `sessionFile`，Agent Hub 的转录视图据此加载）。
-	 * 缺省时 `sessionFile: null`——Hub 里就只看得到「没有会话文件」。
-	 */
-	transcriptPath?: (peerId: string) => string;
-	/** 主 agent id（peer 的 parentId）。 */
-	mainAgentId: string;
-	/** 出站投递实现：把 IRC 正文发到 QQ。 */
-	send: (peer: PeerRecord, text: string) => Promise<void>;
 	/** peer 上限，超出按 lastSeen 淘汰。 */
 	limit: number;
 	/** 目录变化（新增/淘汰/别名）时回调，用于持久化。 */
@@ -132,52 +60,7 @@ export class PeerDirectory {
 		return this.#options.now?.() ?? Date.now();
 	}
 
-	#register(record: PeerRecord): void {
-		const adapter: PeerSessionAdapter = {
-			isStreaming: false,
-			messages: [],
-			deliverIrcMessage: async message => {
-				// 宿主 IrcBus 已 await 这里：抛错会变成 "Failed: … <error>" 回执。
-				await this.#options.send(record, message.body);
-				record.lastSeen = this.#now();
-				return "injected";
-			},
-			drainPendingIrcInboxMessages: () => [],
-			dispose: async () => {
-				this.forget(record.id);
-			},
-			subscribe: () => {
-				throw refusal(record.id);
-			},
-			agent: {
-				getPendingToolResults: () => {
-					throw refusal(record.id);
-				},
-				n: () => {
-					throw refusal(record.id);
-				},
-			},
-		};
-		this.#options.registry.register({
-			id: record.id,
-			displayName: record.alias ?? record.displayName,
-			kind: "sub",
-			parentId: this.#options.mainAgentId,
-			status: "idle",
-			// 鸭子类型：宿主只按 PeerSessionAdapter 的面使用这个替身（PeerRegistry 的
-			// session 字段声明为 unknown，因此这里不需要断言）。
-			session: adapter,
-			sessionFile: this.#options.transcriptPath?.(record.id) ?? null,
-			// 替身只是出站投递端点：Hub 里 `⏎` 应当打开 sessionFile 转录视图，
-			// 而不是把替身当实时会话去 attach（那必然抛 refusal，见 PeerSessionAdapter）。
-			transcriptOnly: true,
-			activity: record.scope === "c2c" ? "QQ 私聊渠道" : "QQ 群渠道",
-			createdAt: record.lastSeen,
-			lastActivity: record.lastSeen,
-		});
-	}
-
-	/** 入站消息带来的会话：不存在就注册成 peer，存在就刷新活跃时间。 */
+	/** 入站消息带来的会话：不存在就登记，存在就刷新活跃时间。 */
 	ensure(event: Pick<InboundEvent, "scope" | "targetId" | "messageId" | "timestamp">): PeerRecord {
 		const id = encodePeerId(event.scope, event.targetId);
 		const existing = this.#peers.get(id);
@@ -186,7 +69,7 @@ export class PeerDirectory {
 			existing.lastSeen = event.timestamp;
 			existing.lastMsgId = event.messageId;
 			this.#evictOverflow(existing);
-			this.#changed();
+			this.#options.onChange?.();
 			return existing;
 		}
 		const record: PeerRecord = {
@@ -198,9 +81,8 @@ export class PeerDirectory {
 			lastMsgId: event.messageId,
 		};
 		this.#peers.set(id, record);
-		this.#register(record);
 		this.#evictOverflow(record);
-		this.#changed();
+		this.#options.onChange?.();
 		return record;
 	}
 
@@ -208,7 +90,6 @@ export class PeerDirectory {
 	remember(record: PeerRecord): void {
 		if (this.#peers.has(record.id)) return;
 		this.#peers.set(record.id, record);
-		this.#register(record);
 		this.#evictOverflow(record);
 	}
 
@@ -222,16 +103,11 @@ export class PeerDirectory {
 		for (const victim of victims) this.forget(victim.id, false);
 	}
 
-	/** 注销并移除一个 peer；`notify=false` 用于批量清理。 */
+	/** 移除一个 peer；`notify=false` 用于批量清理。 */
 	forget(id: string, notify = true): boolean {
 		if (!this.#peers.delete(id)) return false;
-		this.#options.registry.unregister(id);
-		if (notify) this.#changed();
+		if (notify) this.#options.onChange?.();
 		return true;
-	}
-
-	#changed(): void {
-		this.#options.onChange?.();
 	}
 
 	/** 刷新活跃时间与最近入站消息 id（出站回复用）。 */
@@ -240,7 +116,7 @@ export class PeerDirectory {
 		if (!record) return;
 		record.lastSeen = this.#now();
 		if (messageId) record.lastMsgId = messageId;
-		this.#changed();
+		this.#options.onChange?.();
 	}
 
 	get(id: string): PeerRecord | undefined {
@@ -265,9 +141,7 @@ export class PeerDirectory {
 		const record = this.#peers.get(id);
 		if (!record) return false;
 		record.alias = name.trim() || undefined;
-		this.#options.registry.unregister(id);
-		this.#register(record);
-		this.#changed();
+		this.#options.onChange?.();
 		return true;
 	}
 
@@ -276,12 +150,11 @@ export class PeerDirectory {
 	}
 
 	/**
-	 * 全部注销（shutdown / restart 用），不触发 onChange：注销会把 peer 从
-	 * registry 摘掉，但持久化快照应当保留它们——调用方先 `serialize()` 再
-	 * `clear()`，否则最后一次落盘会写成空表。
+	 * 全部移除（shutdown / restart 用），不触发 onChange：持久化快照应当保留它们
+	 * ——调用方先 `serialize()` 再 `clear()`，否则最后一次落盘会写成空表。
 	 */
 	clear(): void {
-		for (const id of [...this.#peers.keys()]) this.forget(id, false);
+		this.#peers.clear();
 	}
 
 	/** 持久化快照：按最近活跃排序并裁剪到上限。 */
@@ -316,6 +189,7 @@ function readPersistedPeer(entry: unknown, now: number): PeerRecord | undefined 
 	const displayName = "displayName" in entry && typeof entry.displayName === "string" ? entry.displayName : undefined;
 	const alias = "alias" in entry && typeof entry.alias === "string" ? entry.alias : undefined;
 	const lastSeen = "lastSeen" in entry && typeof entry.lastSeen === "number" ? entry.lastSeen : now;
+	const lastMsgId = "lastMsgId" in entry && typeof entry.lastMsgId === "string" ? entry.lastMsgId : undefined;
 	return {
 		id: entry.id,
 		scope: entry.scope,
@@ -323,5 +197,6 @@ function readPersistedPeer(entry: unknown, now: number): PeerRecord | undefined 
 		displayName: displayName ?? defaultDisplayName(entry.scope, entry.targetId),
 		alias,
 		lastSeen,
+		...(lastMsgId ? { lastMsgId } : {}),
 	};
 }

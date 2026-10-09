@@ -3,14 +3,14 @@
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
-	"description": "QQ Bot 渠道扩展：把 QQ 私聊/群聊作为 IRC 风格 peer 接进 omp",
+	"description": "QQ Bot 渠道扩展：入站 QQ 消息注入主会话，模型用 qq 工具 / 人用 /qq 命令收发",
 	"omp": {
 		"extensions": ["."]
 	},
 	"scripts": {
 		"check": "bun x tsc --noEmit",
 		"test": "bun test",
-		"e2e": "bun run test/e2e-mock.ts && bun run test/e2e-slash.ts && bun run test/e2e-single-instance.ts && bun run test/e2e-reply-fallback.ts && bun run test/e2e-tool.ts && bun run test/e2e-send.ts && bun run test/e2e-tui.ts && bun run test/e2e-hub.ts && bun run test/e2e-sdk-guard.ts",
+		"e2e": "bun run test/e2e-mock.ts && bun run test/e2e-slash.ts && bun run test/e2e-single-instance.ts && bun run test/e2e-reply-fallback.ts && bun run test/e2e-tool.ts && bun run test/e2e-send.ts && bun run test/e2e-tui.ts && bun run test/e2e-log.ts && bun run test/e2e-sdk-guard.ts",
 		"e2e:channel": "bun run test/e2e-mock.ts",
 		"e2e:slash": "bun run test/e2e-slash.ts",
 		"e2e:lock": "bun run test/e2e-single-instance.ts",
@@ -19,7 +19,7 @@
 		"e2e:send": "bun run test/e2e-send.ts",
 		"e2e:tui": "bun run test/e2e-tui.ts",
 		"e2e:sdk-guard": "bun run test/e2e-sdk-guard.ts",
-		"e2e:hub": "bun run test/e2e-hub.ts"
+		"e2e:log": "bun run test/e2e-log.ts"
 	},
 	"dependencies": {
 		"@tencent-connect/qqbot-nodejs": "^1.0.4"

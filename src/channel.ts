@@ -1,6 +1,6 @@
 /**
- * 渠道编排：入站 QQ 消息 → 准入 → peer 目录 → 宿主 IRC 投递；
- * 出站（模型 `write agent://<peer>`）→ peer 的 deliverIrcMessage → QQ 发送。
+ * 渠道编排：入站 QQ 消息 → 准入 → peer 目录 → 注入宿主主会话（见 src/bridge.ts）；
+ * 出站（`qq` 工具的 send / `/qq send`）→ QQ 发送。
  *
  * 全部依赖注入（transport / peers / deliver / timers），因此 bun test 里可以
  * 用假 transport 跑端到端逻辑，不需要网络。
@@ -16,11 +16,8 @@ import { DEFAULT_CHANNEL_TIMEOUTS, withTimeout, type ChannelTimeouts } from "./t
 import type { TranscriptEntry } from "./transcript";
 import type { InboundEvent, MediaKind, MediaSource, OutboundTarget, QqTransport } from "./types";
 
-/** 入站处理结果：已投递给宿主 / 暂存待投（宿主导入未就绪）/ 被策略跳过。 */
-export type InboundOutcome = "delivered" | "queued" | "skipped" | "handled";
-
-/** 宿主主会话暂时不可投递时最多暂存多少条（会话切换窗口用；超出丢最旧）。 */
-const MAX_PENDING_DELIVERIES = 20;
+/** 入站处理结果：已投递给宿主 / 被策略跳过 / 被命令层就地消费。 */
+export type InboundOutcome = "delivered" | "skipped" | "handled";
 
 export interface QqTimers {
 	setInterval: (fn: () => void, ms: number) => Timer;
@@ -31,7 +28,11 @@ export interface QqChannelOptions {
 	config: QqBotConfig;
 	transport: QqTransport;
 	peers: PeerDirectory;
-	deliver: (delivery: InboundDelivery) => Promise<boolean>;
+	/**
+	 * 把入站消息送进宿主主会话（见 src/bridge.ts）。注入本身是 fire-and-forget
+	 * （一次调用即一次投递，宿主把失败收敛到自己的错误通道），所以没有返回值。
+	 */
+	deliver: (delivery: InboundDelivery) => void;
 	logger: QqLogger;
 	/** 托管定时器（宿主 ctx.setInterval）；缺省则不刷新「正在输入」。 */
 	timers?: QqTimers;
@@ -69,7 +70,6 @@ export class QqChannel {
 	#running = false;
 	#typingTarget?: OutboundTarget;
 	#typingTimer?: Timer;
-	#pending: InboundDelivery[] = [];
 
 	constructor(options: QqChannelOptions) {
 		this.#options = options;
@@ -134,42 +134,9 @@ export class QqChannel {
 			body,
 			ts: event.timestamp,
 		};
-		let delivered = false;
-		try {
-			// 先把更早积压的消息投出去，保持会话内的先后顺序。
-			await this.flushPending();
-			delivered = await this.#options.deliver(delivery);
-			if (!delivered) {
-				this.#pending.push(delivery);
-				if (this.#pending.length > MAX_PENDING_DELIVERIES) this.#pending.shift();
-				this.#options.logger.warn("QQ 消息暂存：宿主主会话尚不可投递", { from: delivery.from });
-				return "queued";
-			}
-			return "delivered";
-		} finally {
-			// 私聊投递成功后输入态由宿主 agent_end 停；没投出去就别再刷新。
-			if (!delivered) this.stopTyping();
-		}
-	}
-
-	/** 投递暂存队列（启动后、每次入站前、宿主 agent_start 时调用）；返回投递条数。 */
-	async flushPending(): Promise<number> {
-		let flushed = 0;
-		while (this.#pending.length > 0) {
-			const delivery = this.#pending[0];
-			if (!delivery) break;
-			const ok = await this.#options.deliver(delivery);
-			if (!ok) break;
-			this.#pending.shift();
-			flushed += 1;
-		}
-		if (flushed > 0) this.#options.logger.info("QQ 暂存消息已补投", { flushed });
-		return flushed;
-	}
-
-	/** 暂存条数（诊断用）。 */
-	get pendingCount(): number {
-		return this.#pending.length;
+		this.#options.deliver(delivery);
+		// 私聊的输入态由宿主 agent_end 停掉。
+		return "delivered";
 	}
 
 	/** 出站文本：peer.lastMsgId 存在时走 QQ 被动回复（否则为主动推送）。 */

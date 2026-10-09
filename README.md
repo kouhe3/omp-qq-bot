@@ -1,6 +1,13 @@
 # tencent_qq_bot — 给 omp 接 QQ Bot 消息渠道
 
-把 QQ 私聊/群聊接成 **IRC 风格 peer**：QQ 来消息 → omp 会话里出现一条 `irc:incoming` 卡片并唤起一轮；模型用 `write` 回 `agent://qq-c2c-<openid>` 就发回 QQ。
+把 QQ 私聊/群聊接成 omp 里的一条**独立渠道**：QQ 来消息 → 主会话里出现一条 `qq:incoming` 卡片并唤起一轮；模型用 `qq` 工具的 `send` 回消息，人用 `/qq` 命令看状态、看完整消息、发消息。
+
+**刻意不接 IRC**：上游 omp 的 IRC（`IrcBus` / `deliverIrcMessage` / `irc:incoming` / `agent://<peer>`）是给 omp 内部 agent 之间通信设计的，不是给外部渠道准备的。借用它会把渠道卷进一串不相干的语义：`write agent://all` 广播会把外部渠道也算成收件人、Agent Hub 会把渠道端点当真实会话去 attach、`history://` 会先读替身的空 `messages`。这条渠道只需要「收得进来、发得出去」两个面，所以：
+
+- **入站**：`pi.sendMessage(customType: "qq:incoming", { deliverAs: "aside", triggerTurn: true })`——会话空闲时唤起一轮，流式中在下一个 step 边界作为非打断 aside 落地；
+- **出站**：`qq` 工具（模型）与 `/qq send` 命令（人/daemon）——QQ 会话不是 omp 子会话，**不注册进 AgentRegistry**。
+
+代价（有意取舍）：宿主对主 agent 不做任何代发，模型必须显式调用发送面；一轮结束对方还没收到时由 `replyFallback` 兜底（§6.3）。
 
 ## 1. 能不能直接用腾讯官方的 openclaw-qqbot？不能
 
@@ -14,39 +21,39 @@
 QQ 用户/群 ──WS──▶ QQBot SDK ──▶ InboundEvent ──▶ 准入策略 ──▶ 斜杠命令拦截
                                                                    │ 未命中
                                                                    ▼
-                                                    peer 目录（AgentRegistry 注册替身）
+                                                    会话目录（内存 + qqbot-peers.json）
                                                                    │
-                                             主会话 deliverIrcMessage → irc:incoming 卡片 + 唤起一轮
+                                      主会话 pi.sendMessage → qq:incoming 卡片 + 唤起一轮
                                                                    │
                               兜底：一轮结束对方仍没收到任何出站 → remind / relay（见 §6）
                                                                    │
-QQ 用户/群 ◀──HTTP── SDK ◀── deliverIrcMessage ◀── IrcBus ◀── 模型 write agent://qq-…
+QQ 用户/群 ◀──HTTP── SDK ◀── qq 工具 send / 命令 ◀── 模型（或人）
 ```
 
 | QQ 概念 | omp 侧 | 说明 |
 |---|---|---|
-| 私聊对象（user openid） | peer `qq-c2c-<openid>` | 小写、无 `:`（`agent://` 的 authority 会被 URL 解析成 host:port） |
-| 群（group openid） | peer `qq-group-<openid>` | 群成员是消息正文里的署名，不是新 peer |
-| 入站消息 | `irc:incoming` 自定义卡片 | 由宿主 `IrcBridge` 生成，空闲时唤起一轮，流式中作为 aside |
-| 出站 `write` | QQ 被动回复（带 `msg_id`） | SDK 自动递增 `msg_seq` |
+| 私聊对象（user openid） | 会话 `qq-c2c-<openid>` | 小写、无 `:`/`/`（会出现在工具参数、文件名与 TUI 文本里） |
+| 群（group openid） | 会话 `qq-group-<openid>` | 群成员是消息正文里的署名，不是新会话 |
+| 入站消息 | `qq:incoming` 自定义卡片 | 扩展自己注入（`src/bridge.ts`），空闲时唤起一轮，流式中作为 aside |
+| 出站 | QQ 被动回复（带 `msg_id`） | `qq` 工具 send / `/qq send`；SDK 自动递增 `msg_seq` |
 
-### 为什么是「鸭子类型 peer」
+### 与宿主之间只有两个面
 
-omp 没有给外部渠道留注册口（全仓无 `registerChannel`/`channelAdapter`）。可用的事实：
-
-- 出站：`IrcBus` 只要求 `registry.get(id).session.deliverIrcMessage(msg)`（`irc/bus.ts:171`）——peer 的 session 可以是替身；
-- 入站：主会话自己的 `deliverIrcMessage` 就是宿主生成卡片/唤起轮次的入口（`session/irc-bridge.ts:177`）；
-- 其余对 `ref.session` 的访问全是可选链，或被 `status === "running"` 挡住（`job-control.ts:436`、`agent-hub-renderer.ts:111`、`history-protocol.ts:392`、`registry-helpers.ts:52`）——peer 用 `status:"idle"` + 下面这几个成员即可：
+omp 没有给外部渠道留注册口（全仓无 `registerChannel`/`channelAdapter`），而渠道也不需要：注入口与发送口都是公开的扩展 API。
 
 ```ts
-{
-  isStreaming: false, messages: [], deliverIrcMessage(), drainPendingIrcInboxMessages(), dispose(),
-  // 下面是「拒绝被查看」的那两个（见 §6.5）：Hub 聚焦路径会读它们，缺了就崩。
-  subscribe(), agent: { getPendingToolResults(), n() },
-}
+// 入站（src/bridge.ts）：注入面来自当前会话的扩展工厂；宿主每次主会话 session_start
+// 都会把工厂重绑到新会话，所以 runtime 里存的是可变对象、方法跟着换代（`inject.sendMessage`）
+pi.sendMessage(
+  { customType: "qq:incoming", content, display: true, attribution: "agent" },
+  { deliverAs: "aside", triggerTurn: true },
+);
 ```
 
-**接触面全部集中在 `src/peers.ts`**，omp 升级时只需审这一处。
+- 投递**没有失败分支**：宿主把 `sendMessage` 的错误收敛进自己的错误通道，扩展侧看不到回执——所以渠道不再需要「暂存待投」队列（旧版为 `deliverIrcMessage` 返回 false 而写）。
+- `attribution: "agent"`：宿主的 `attribution` 是「这条消息谁发起的」记账口径（只有 `"user"` / `"agent"` 两个值），并且只有 `"user"` 才被宿主算成「用户输入」（`clearQueue` 的编辑器回填、最近用户活动时间都只认它）。QQ 入站虽然是外面的人在说话，但它在 omp 里不是**本机操作者**敲的字——回填进操作者的编辑器、拿它刷新「最近用户活动」都是错的，所以入站卡片与 `qq:reply-reminder` 一律标 `"agent"`。
+- 正文在注入前过 `stripControl`（`src/sanitize.ts`）：卡片正文会进宿主**不做转义**的 TUI 文本组件，QQ 消息是不可信输入。
+- 出站两个入口（工具的 `send`、命令的 `/qq send`）走同一条 `QqChannel.sendText`：被动回复优先、写转录、清「待回复」标记。
 
 ## 3. 安装与配置
 
@@ -54,8 +61,8 @@ omp 没有给外部渠道留注册口（全仓无 `registerChannel`/`channelAdap
 cd ~/.omp/agent/extensions/tencent_qq_bot
 bun install
 bun x tsc --noEmit   # 类型检查
-bun test             # 115 项单测
-bun run e2e          # 九段端到端（不需要 QQ 凭据；e2e:tui / e2e:hub 起真 TUI）
+bun test             # 123 项单测
+bun run e2e          # 九段端到端（不需要 QQ 凭据；e2e:tui / e2e:log 起真 TUI）
 ```
 
 `<agentDir>/qqbot.json`（可选；**不配也能加载**，只是不连网关，`/qq status` 会说缺什么）：
@@ -90,19 +97,22 @@ bun run e2e          # 九段端到端（不需要 QQ 凭据；e2e:tui / e2e:hub
 
 ## 4. 用法
 
-模型侧（主会话）：
+模型侧（主会话）用 `qq` 工具：
 
 ```
-write  path: "agent://qq-c2c-a1b2c3d4e5f6a7b8"  content: "收到"
+{"action":"send","peer":"qq-c2c-a1b2c3d4e5f6a7b8","text":"收到"}
 ```
+
+`qq:incoming` 卡片末尾就是这一行用法（`peer` 是该会话的 id），所以模型不必记 id。
 
 `qq` 工具（`loadMode: essential`）：
 
 | action | 作用 |
 |---|---|
 | `list` | 列出已知 QQ 会话（与 `/qq list`、QQ 侧 `/list` 同名同格式） |
-| `send` | 显式发文本 |
-| `media` | 发图片/视频/语音/文件（`write` 只能发文本） |
+| `send` | **回消息就靠它**：`peer` + `text` |
+| `log` | 读最近 N 条**完整**消息（卡片正文有 8000 字符上限） |
+| `media` | 发图片/视频/语音/文件 |
 | `status` | 连接状态、凭据、单实例锁归属 |
 | `alias` | 给长 openid 起人话名 |
 | `panel` | 用 REST API 注册/复用 QQ 指令面板（幂等） |
@@ -122,17 +132,17 @@ write  path: "agent://qq-c2c-a1b2c3d4e5f6a7b8"  content: "收到"
 | `QQ ○ 未连接（/qq connect）` | 没人持有，本会话可以接手 |
 | `QQ ⨯ 未配置` | 缺 AppID/AppSecret（此时不占锁，见 §6.1） |
 
-换手流程：A 里 `/qq disconnect` → B 里 `/qq connect`（peer 表从磁盘恢复，B 能继续 `write agent://<peer>`）。B 的状态**不需要手动刷**：没连着时每 10s 只读看一眼锁文件。
+换手流程：A 里 `/qq disconnect` → B 里 `/qq connect`（会话表从磁盘恢复，B 能继续用同一批 id/别名与 `lastMsgId`）。B 的状态**不需要手动刷**：没连着时每 10s 只读看一眼锁文件。
 
-**看完整消息**（主会话的 irc 卡片正文有 8000 字符上限，超了会写「内容过长已截断」）：
+**看完整消息**（注入主会话的卡片正文有 8000 字符上限，超了会写「内容过长已截断」）：
 
 | 入口 | 谁能用 | 说明 |
 |---|---|---|
 | `/qq log <peer> [条数]` | 人（TUI） | 打印最近 N 条转录（含头部：完整转录文件路径；单条 >2000 字符按条截断并提示看文件） |
 | `qq log`（工具动作） | 模型 | 同一份渲染（`formatTranscriptDigest`），条数参数 `limit` |
-| Agent Hub → 选中该 peer → `⏎` | 人（TUI） | `⏎` 的标签是 `Open transcript`，但实现在 advisor/aborted/collab 之外一律走 `focusAgentSession` → peer 得到明确拒绝（§6.5）。宿主支持「转录端点」（扩展已声明 `transcriptOnly`）后这个键才会渲染该文件 |
 | `omp render <转录文件> --plain` | 人（终端） | **今天就能看**：把 peer 的 jsonl 丢进宿主自己的转录渲染管线（`omp render`，同一套组件） |
-| ~~`read history://<peer-id>`~~ | 模型 | **实测无效**：宿主的 resolve 先取 `ref.session.messages`（替身是空数组），文件分支根本走不到 → 只回一行标题。别再教模型用这条 |
+
+Agent Hub 里**没有** QQ 行：QQ 会话不注册进 AgentRegistry（§2），这也是为什么「看消息」必须有自己的入口。
 
 转录文件（`<QQBOT_STATE_DIR>/qqbot-transcripts/<peer-id>.jsonl`，宿主会话 jsonl 格式）：
 
@@ -191,9 +201,9 @@ e2e 断言：两个进程、一条入站 → **恰好一条回复、恰好一个
 
 ### 6.3 「模型以为自己回了」——reply fallback
 
-模型对 peer 场景的惯例是把答案写在自己的输出里，而宿主对**主 agent 不做任何代发**（`prompts/system/irc-incoming.md`：No one replies on your behalf）→ 一轮跑完、QQ 那边什么都没收到，模型却以为答了。
+模型对聊天场景的惯例是把答案写在自己的输出里，而宿主对**主 agent 不做任何代发**（`pi.sendMessage` 只是把入站消息放进上下文）→ 一轮跑完、QQ 那边什么都没收到，模型却以为答了。渠道越像「peer」，这种错觉越容易发生；这也是不接 IRC 的另一个理由——IRC 路径天然让模型以为「回一条消息」是写正文。
 
-`src/reply-guard.ts`：入站投给模型时登记「对方在等回复」，任何出站（write/tool/命令回复/`/qq send`）清掉标记；`agent_end`（且 `willContinue !== true`）时按 `replyFallback` 兜底：
+`src/reply-guard.ts`：入站投给模型时登记「对方在等回复」，任何出站（`qq` 工具 send / 命令回复 / `/qq send`）清掉标记；`agent_end`（且 `willContinue !== true`）时按 `replyFallback` 兜底：
 
 | 模式 | 行为 |
 |---|---|
@@ -201,7 +211,7 @@ e2e 断言：两个进程、一条入站 → **恰好一条回复、恰好一个
 | `relay` | 直接把该轮最后一段助手正文发给对方（与宿主对子 agent 的 wake-relay 同构），对方永远不至于收不到话 |
 | `off` | 只记日志 |
 
-e2e 用 `--tools=read` 去掉 `write` 工具来**确定性地**证明这条兜底路径（`test/e2e-reply-fallback.ts`）。
+e2e 怎么钉住它（`test/e2e-reply-fallback.ts`）：把兜底设成最敏感的 `relay`，断言一轮结束对方**恰好**收到一条——工具发过就清掉了守门标记（兜底不动），没发则由兜底代发（不重复、也不落空）。注意 `--tools=read` / `--no-tools` 只收窄**内建**工具，扩展注册的 `qq` 照旧可调用（`resolveBuiltinToolPlan` 只处理内建名单），所以「去掉发送工具、逼出兜底」这条路对渠道扩展不成立，别再按旧口径读这条测试。
 
 ### 6.4 宿主 30s handler 硬超时：出网调用一律有界
 
@@ -222,50 +232,19 @@ e2e 用 `--tools=read` 去掉 `write` 工具来**确定性地**证明这条兜�
 
 回归测试：`test/channel.test.ts`（transport 永不 resolve → 有界失败）、`test/e2e-sdk-guard.ts`（真实 sdk 路径 40s 内无超时帧、状态收敛到「连接失败」、锁被放掉）。
 
-### 6.5 Agent Hub 点 QQ peer：明确拒绝，而不是崩
+### 6.5 合成转录的格式契约（`omp render` 能读）
 
-症状：在 Agent Hub 里点 QQ peer →
-`undefined is not an object (evaluating 'this.ctx.viewSession.agent.getPendingToolResults')`。
+转录文件是**宿主会话文件格式**，这样 `omp render <文件> --plain` 就能直接用它自己的渲染管线读（同一套组件，不用另写查看器）。两个必须遵守的契约：
 
-原因：Hub 的聚焦路径（`session-focus-controller#attach`）把 `registry.get(id).session` **当真实 `AgentSession`** 用，
-而 peer 的 session 是替身。执行顺序决定了挡在哪：
-
-```
-focusAgent → #attach(target)
-  ├─ ctx.clearTransientSessionUi()
-  ├─ eventController.resetTranscriptAnchors()   ← 这里就会读 viewSession.agent.*
-  │    └─ #seedHeldCompletionsFromPendingResults() → viewSession.agent.getPendingToolResults()  ← 崩在这
-  ├─ target.subscribe(...)                      ← 走到这说明上一关过了
-  ├─ statusLine.setSession(target, id)          ← 状态栏会读一大堆真实成员
-  └─ renderInitialMessages → restorePendingToolResults()
-```
-
-做法：替身在这两处**主动抛可读错误**——`agent.getPendingToolResults()`（HEAD 里叫 `agent.n()`，两个名字都留着）与 `subscribe()`。
-宿主 `#attach` 的 catch 会退回主会话，`input-controller#focusResolvedAgent` 把 message 当状态显示，于是用户看到的是
-「QQ 会话 <id> 是外部渠道端点，不是可查看的 omp 子会话（用 /qq status 看连接状态）」。
-
-不做的事：不去凑齐真实 `AgentSession` 的面。那是一条无底洞（`statusLine.setSession` 会读 context/model/todos/job snapshot…），
-而且凑出来也只是个空壳视图——QQ 的真实对话在主会话里，不在 peer 上。
-
-回归测试：`test/e2e-hub.ts`（真 TUI：双击 ← 开 Hub → 选中 peer → enter → 支持 `transcriptOnly` 的宿主断言转录视图渲染，18.4.x 断言可读拒绝；两版都断言无 JSC 崩溃、`/qq log` 能打出完整原文），另有 `test/peers.test.ts` 的单测钉住替身这两个成员。
-
-**为什么进不去转录视图（源码定位，18.4.3 / 18.4.4 / repo HEAD 一致）**：Hub 的 `#activateAgent` 只在
-`kind === "advisor" || status === "aborted" || collab guest || 无 focusAgent` 时走 `openChat(id)`（即 `AgentTranscriptViewer`）；
-peer 是 `kind: "sub"` + `status: "idle"`，于是走 `focusAgentSession` → `ensureLive` 里
-`if (ref.session) return ref.session` 把替身原样交出去 → `#attach` 撞上 refusal。也就是说：
-**转录视图本身存在、也读 `ref.sessionFile`（peer 已经挂了这个路径），缺的只是「⏎ 该不该走它」的判断。**
-
-宿主需要的唯一扩展点（→ 本仓库已备好 feature issue 草稿，见 `tasks/`）：让 ref 能声明「我是转录端点，没有可聚焦的实时会话」。扩展这边已经按
-`transcriptOnly: true` 注册（`src/peers.ts`）——18.4.4 的 `AgentRegistry.register` 逐字段拷贝，认不得这个键就丢弃，
-所以旧宿主上无副作用；支持它的宿主上，Hub `⏎` 会直接渲染 `sessionFile`（真 TUI 验过：8300+ 字符那条消息的结尾在视图里可见）。
-
-顺带一个**必须**的格式要求（实测，两种崩溃）：宿主转录渲染管线（`omp render` 与 Hub 转录视图共用
-`ChatTranscriptBuilder`）对 assistant 条目的 `usage` 形状很挑——
+1. **首行必须是合法 header**（`{"type":"session","version":3,"id":…}`）：`loadWithKnownSize` 对 header 非法的文件会把 entries 当空。
+2. **assistant 条目的 `usage` 必须存在且字段齐全**（实测两种崩溃）：宿主转录渲染管线对 `usage` 形状很挑——
 **① 省略 `usage`**：Hub 视图在 `chat-transcript-builder.ts:428` 读 `message.usage.cacheRead` 抛错
 （`omp render` 因为消息先被归一化而侥幸能跑，两条路行为不一致）；
 **② `usage` 存在但缺 `cost`**：两条路都在 `usage-row.ts:74` 读 `usage.cost.total` 抛
 `TypeError: undefined is not an object`，视图整个起不来。
 所以 `src/transcript.ts` 写 assistant 条目时带一份**零成本且字段全**的 `usage`（渠道正文没有 token 计费口径）。
+
+**Agent Hub 里看不到 QQ 会话**：会话不注册进 AgentRegistry，Hub 的 roster 自然没有它（这是刻意的——见开头「刻意不接 IRC」）。看消息走 §4 的两个入口，真 TUI 断言在 `test/e2e-log.ts`。
 
 ## 7. 审批与阻塞（与 QQ 的边界）
 
@@ -279,20 +258,20 @@ peer 是 `kind: "sub"` + `status: "idle"`，于是走 `focusAgentSession` → `e
 
 ## 8. 验证
 
-`bun test`（115 项）：准入策略、peer 目录（注册/淘汰/别名/持久化自洽）、正文格式化、斜杠命令路由、`/qq` 参数切分（10 项：verb + 原样余量、引用候选与「最短命中」、多行正文不被压平）、单实例锁（19 项，含只读 `peekBotLock`、`mkdir`→`meta` 创建窗口与 `touch` 刷新目录心跳）、reply guard（14 项）、状态栏文案（8 项）、配置加载（文件/环境变量优先级、`QQBOT_CONFIG_PATH`）、渠道出网预算（4 项，含「transport 永不 resolve 也不挂死」的回归）、peer 转录格式与终端净化（11 项）。
+`bun test`（123 项）：准入策略、会话目录（登记/淘汰/别名/持久化自洽）、正文格式化（含回复指引与截断顺序）、斜杠命令路由、`/qq` 参数切分（verb + 原样余量、引用候选与「最短命中」、多行正文不被压平）、单实例锁（含只读 `peekBotLock`、`mkdir`→`meta` 创建窗口与 `touch` 刷新目录心跳）、reply guard、状态栏文案、配置加载（文件/环境变量优先级、`QQBOT_CONFIG_PATH`）、渠道出网预算（含「transport 永不 resolve 也不挂死」的回归）、入站注入面（`sendMessage` 参数形状 + 净化）、渠道入站编排、转录格式与终端净化。
 
 `bun run e2e` 九段（真实 omp 进程 + 模型，走 `mock` 传输层落盘收发，不需要 QQ 凭据）：
 
 | 脚本 | 断言 |
 |---|---|
-| `test/e2e-mock.ts` | QQ 消息 → `irc:incoming` 卡片 → 模型 `write agent://qq-c2c-…` → outbox 收到正文（带被动回复 `msg_id`） |
+| `test/e2e-mock.ts` | QQ 消息 → `qq:incoming` 注入 → 模型调 `qq` 工具 `send` → outbox 收到正文（带被动回复 `msg_id`） |
 | `test/e2e-slash.ts` | `/help` 就地回复，且**没有模型轮次**、没有上下文注入 |
 | `test/e2e-single-instance.ts` | 两个进程一条入站 → 恰好一条回复、恰好一个进程起轮次 |
-| `test/e2e-reply-fallback.ts` | 无 `write` 工具时，兜底把该轮正文发给对方 |
+| `test/e2e-reply-fallback.ts` | 回复路径互斥：`replyFallback=relay` 下，一轮结束对方**恰好**收到一条（工具发了就清掉守门标记、没发则由兜底代发，不重复也不落空） |
 | `test/e2e-tool.ts` | `qq` 工具 `status`/`list`/`log` 可用；peer 跨进程从磁盘恢复；`log` 返回转录原文 |
 | `test/e2e-send.ts` | 宿主侧 `/qq send <peer> <正文>`（17 断言）：RPC `prompt` 派发、**零模型轮次**（`prompt_result.agentInvoked=false` + 5s 内无 `agent_start`）、outbox 收到正文且带被动回复 `msg_id`、那条出站也写进 peer 转录、多行正文原样（换行/连续空格/行首缩进）、含空格的别名能设也能当引用、缺正文与找不到 peer 都回绝且不发任何东西 |
 | `test/e2e-tui.ts` | **真 TUI**（PTY + `OMP_TUI_DEBUG` 命名管道驱动输入、读绘制窗口）：状态栏四种状态、入站后会话数实时 +1、非持有者被拒、A 断开后 B 靠轮询发现并接手且恢复出 peer 表 |
-| `test/e2e-hub.ts` | **真 TUI 驱动 Agent Hub**（13 断言）：双击 ← 打开 → 选中 peer → enter（宿主支持 `transcriptOnly` 时断言**转录视图渲染出那条 8300+ 字符消息的结尾**；18.4.x 上断言可读拒绝且 SKIP 该条）；`/qq log`、`/qq help`、`/qq list` 的真实输出。`QQBOT_E2E_OMP=<cli.ts>` 可指向源码 checkout 的宿主 |
+| `test/e2e-log.ts` | **真 TUI**：`/ping` 只登记会话；8300+ 字符的长消息**转录里是完整原文**而主会话卡片写着「内容过长已截断」；`/qq log`、`/qq help`、`/qq list` 的真实输出。`QQBOT_E2E_OMP=<cli.ts>` 可指向源码 checkout 的宿主 |
 | `test/e2e-sdk-guard.ts` | 真实 `websocket` 路径 + 假凭据：40s 内**没有** `handler timed out` / `extension_error` 帧，状态栏从「连接中」收敛到「连接失败」，失败原因进日志，且失败后放掉单实例锁；另跑一个**完全没配凭据**的会话：照常启动、不占锁、不写 peer 表 |
 
 `test/e2e-tui.ts` 用 `QQBOT_STATE_DIR` 指向临时目录，不污染真实 `agentDir`。
@@ -300,6 +279,7 @@ peer 是 `kind: "sub"` + `status: "idle"`，于是走 `focusAgentSession` → `e
 ## 9. 已知限制
 
 - 未接的场景：QQ 频道（guild）/频道私信、Webhook 传输（配置位已留）、定时主动推送、内联键盘按钮与审批（omp 有自己的审批流，不做双份）。
+- 入站投递是 fire-and-forget：宿主的 `sendMessage` 不返回「是否真的起了一轮」，扩展侧也没有失败回调——投出去就算投出去（旧版为 IRC 的 `deliverIrcMessage` 返回值维护过一条「暂存待投」队列，已随 IRC 一起去掉）。
 - **真实 QQ 网关路径（`transport: websocket`）尚未用真实凭据验证**；SDK 调用面按官方文档与 SDK 类型实现，行为未在真机确认。指令面板注册同理（REST 形状已按官方文档实现，未真机跑过）。
 - 内建 TUI 命令无法转发（§6.2），`commands.forward` 默认空——一旦加入 `qq`，QQ 侧白名单用户就能用 `/qq send <别的 peer> 正文` 跨会话发送、乃至 `/qq disconnect`（§7 的审批边界同理，放开前先想清楚）。
 - 输入态保活靠 `ctx.setInterval`（裸定时器抛错会拆会话，已避开）。
@@ -310,14 +290,14 @@ peer 是 `kind: "sub"` + `status: "idle"`，于是走 `focusAgentSession` → `e
 index.ts                扩展入口：装配、生命周期、/qq 命令、reply fallback 接线
 src/config.ts           qqbot.json + env 配置
 src/types.ts            内部数据契约（与 SDK/宿主解耦）
-src/peer-id.ts          peer id 编解码
-src/peers.ts            peer 目录 + AgentRegistry 替身（鸭子类型接触面都在这里）
-src/bridge.ts           入站 → 主会话 deliverIrcMessage
-src/channel.ts          渠道编排：准入 → 拦截 → 投递；出站发送
+src/peer-id.ts          会话 id 编解码（工具/命令/文件名的稳定句柄）
+src/peers.ts            会话目录（内存表 + 落盘快照；不碰 AgentRegistry）
+src/bridge.ts           入站 → 主会话 pi.sendMessage（唯一的宿主注入面）
+src/channel.ts          渠道编排：准入 → 拦截 → 注入；出站发送
 src/commands.ts         QQ 侧斜杠命令路由（含 /usage、/compact 原生代理）
 src/reply-guard.ts      「一轮结束仍没回复」的兜底策略
 src/panels.ts           REST /v2/panels 指令面板（幂等）
-src/inbound-text.ts     入站正文（署名/引用/附件/群上下文）
+src/inbound-text.ts     入站正文（署名/引用/附件/群上下文 + 回复指引）
 src/policy.ts           准入策略（纯函数）
 src/command-args.ts     `/qq` 参数切分（verb + 原样余量、引用候选）
 src/status.ts           状态栏文案（纯函数）+ 写入那一格
@@ -326,5 +306,5 @@ src/tool.ts             qq 工具
 src/lock.ts             单实例锁（acquire / 只读 peek）
 src/transports/sdk.ts   真实 QQ 网关（官方 SDK + 中间件链）
 src/transports/mock.ts  文件落盘传输层（e2e/离线联调）
-test/                   115 项单测 + 九段 e2e（真 TUI、Agent Hub、真实 sdk 路径守卫）
+test/                   123 项单测 + 九段 e2e（真 TUI、完整消息、真实 sdk 路径守卫）
 ```

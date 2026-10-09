@@ -30,7 +30,7 @@ export interface InboundEvent {
 	senderName?: string;
 	/** 已清洗的正文（去掉了 <@!appid> 等标记）。 */
 	content: string;
-	/** QQ 消息 id，用作 IRC 消息 id 与被动回复凭据。 */
+	/** QQ 消息 id：出站被动回复的凭据（`msg_id`），也用于去重/追溯。 */
 	messageId: string;
 	/** epoch ms。 */
 	timestamp: number;

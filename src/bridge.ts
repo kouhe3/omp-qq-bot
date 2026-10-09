@@ -1,78 +1,64 @@
 /**
- * 入站 QQ 消息 → 宿主主会话的 IRC 投递。
+ * 入站 QQ 消息 → 宿主主会话的注入。
  *
- * 走主会话自己的 `deliverIrcMessage`（宿主 IrcBridge 的公开方法）：它与 peer
- * 之间的消息完全同一条路径——空闲时唤起一轮（wake），流式中作为下个
- * step 边界的 interrupting aside，卡片类型同样是 `irc:incoming`。
+ * 走宿主扩展 API 的 `pi.sendMessage`（`deliverAs: "aside"`）：会话空闲时它按一条
+ * 带 `triggerTurn` 的注入唤起一轮，流式中则在下一个 step 边界作为非打断 aside 落地
+ * ——正是渠道需要的行为，而且这是宿主给扩展准备的公开面。
  *
- * 为什么不走 `IrcBus`：宿主没有把 `IrcBus`/`executeSend` 放进包导出面，
- * 而扩展禁止运行时 import 宿主包；主会话对象则可以从 AgentRegistry 拿到。
- * 代价：模型若正阻塞在 `wait` 的 mailbox 上，消息不会作为 wait 结果返回，
- * 而是按 aside 注入（可中断 wait 会提前结束）——功能上等价。
+ * **为什么不走 IRC**：上游 omp 的 IRC（`IrcBus` / `deliverIrcMessage` /
+ * `irc:incoming` 卡片）是给 omp 内部 agent 之间通信设计的，不是给外部渠道准备的。
+ * 借用它会连带一串不属于渠道的语义：`write agent://all` 广播把外部渠道也算进去、
+ * Agent Hub 把 peer 当真实会话去 attach、`history://` 先读替身的空 `messages` 等。
+ * 渠道自己只需要「收得进来、发得出去」，所以入站走 sendMessage、出站走 qq 工具。
+ *
+ * 代价（有意取舍）：宿主对主会话不做任何代发，模型必须**显式**调用发送面；模型若
+ * 只把答案写在自己输出里，对方什么都收不到 —— 由 `src/reply-guard.ts` 兜底。
  */
 import type { QqLogger } from "./log";
-import type { PeerRegistry } from "./peers";
+import { stripControl } from "./sanitize";
 
-/** 宿主 AgentSession 上我们用到的面。 */
-interface IrcDeliverySession {
-	deliverIrcMessage?(message: {
-		id: string;
-		from: string;
-		to: string;
-		body: string;
-		ts: number;
-		replyTo?: string;
-	}): Promise<unknown>;
-}
-
+/** 一条要注入宿主会话的入站消息。 */
 export interface InboundDelivery {
-	/** IRC 消息 id（用 QQ 消息 id）。 */
+	/** QQ 消息 id。 */
 	messageId: string;
-	/** 发送方 peer id。 */
+	/** 发送方 peer id（`qq-c2c-<openid>` / `qq-group-<openid>`）。 */
 	from: string;
+	/** 已渲染的正文（见 src/inbound-text.ts）。 */
 	body: string;
 	ts: number;
-	/** 被回复的 IRC 消息 id。 */
-	replyTo?: string;
+}
+
+/** 注入用的自定义消息类型（TUI 卡片标题、转录里的 `customType`）。 */
+export const QQ_INCOMING_TYPE = "qq:incoming";
+
+/** `pi.sendMessage` 的结构子集；生产里由 index.ts 绑定到宿主。 */
+export interface InboundInjector {
+	sendMessage(
+		message: { customType: string; content: string; display: boolean; attribution: "agent" },
+		options: { deliverAs: "aside"; triggerTurn: boolean },
+	): void;
 }
 
 export interface HostSinkOptions {
-	registry: PeerRegistry;
-	mainAgentId: string;
+	inject: InboundInjector;
 	logger: QqLogger;
 }
 
 /**
- * 主会话尚未注册（headless/未启动）时返回 false，由调用方决定是丢弃还是重试；
- * 投递异常向上抛，让 channel 记日志。
+ * 生成入站投递函数。宿主把 `sendMessage` 的错误上报收敛在自己的通道里（扩展侧看不到
+ * 返回值，也没有失败回调），所以这里没有「投递失败」分支——一次调用就是一次投递。
  */
-export function createHostSink(options: HostSinkOptions): (delivery: InboundDelivery) => Promise<boolean> {
-	return async delivery => {
-		const main = options.registry.get(options.mainAgentId);
-		if (!main) {
-			options.logger.warn("主 agent 未注册，QQ 消息丢弃", { from: delivery.from });
-			return false;
+export function createHostSink(options: HostSinkOptions): (delivery: InboundDelivery) => void {
+	return delivery => {
+		const content = stripControl(delivery.body).trim();
+		if (content.length === 0) {
+			options.logger.warn("QQ 入站正文为空，未注入", { from: delivery.from });
+			return;
 		}
-		// 结构性收窄：registry 的 session 字段是 unknown，这里按用到的面检查一次。
-		const session = main.session;
-		if (!session || typeof session !== "object" || !("deliverIrcMessage" in session)) {
-			options.logger.warn("主会话不支持 IRC 投递，QQ 消息丢弃", { from: delivery.from });
-			return false;
-		}
-		const deliver = session.deliverIrcMessage;
-		if (typeof deliver !== "function") {
-			options.logger.warn("主会话 IRC 投递接口异常，QQ 消息丢弃", { from: delivery.from });
-			return false;
-		}
-		const bound: IrcDeliverySession = { deliverIrcMessage: deliver.bind(session) as IrcDeliverySession["deliverIrcMessage"] };
-		await bound.deliverIrcMessage?.({
-			id: delivery.messageId,
-			from: delivery.from,
-			to: options.mainAgentId,
-			body: delivery.body,
-			ts: delivery.ts,
-			...(delivery.replyTo ? { replyTo: delivery.replyTo } : {}),
-		});
-		return true;
+		// display：人在 TUI 里看得见这条入站；aside + triggerTurn：空闲时唤起一轮。
+		options.inject.sendMessage(
+			{ customType: QQ_INCOMING_TYPE, content, display: true, attribution: "agent" },
+			{ deliverAs: "aside", triggerTurn: true },
+		);
 	};
 }

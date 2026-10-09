@@ -1,10 +1,11 @@
 /**
- * QQ 会话 ↔ IRC peer id 的编解码。
+ * QQ 会话 ↔ 渠道侧 id 的编解码。
  *
- * peer id 会出现在 `agent://<id>`、`history://<id>` 里，因此必须满足：
- * - 不含 `:`（`agent://qq:c2c:x` 的 authority 会被 URL 解析成 host:port 并抛错）
- * - 不含 `/`、空格、控制字符（会被当路径分隔符或污染卡片渲染）
- * - 全小写（宿主对 `history://<id>` 做大小写不敏感回退，统一小写可避免歧义）
+ * 这个 id 是会话在**模型与人的接口**上的稳定句柄：`qq` 工具的 `peer` 参数、
+ * `/qq log|alias|send` 的引用、`qqbot-peers.json` 与转录文件名都用它。
+ * 因此必须满足：
+ * - 不含 `:`、`/`、空格、控制字符（要能安全出现在工具参数、文件路径与 TUI 文本里）
+ * - 全小写（引用解析一律大小写不敏感，统一小写可避免歧义）
  *
  * 形式：`qq-<scope>-<sanitized target id>`，例如
  * `qq-c2c-a1b2c3d4e5f6` / `qq-group-0f1e2d3c4b5a`。

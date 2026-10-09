@@ -1,9 +1,9 @@
 /**
- * `qq` 工具：补 `write agent://<peer>` 覆盖不到的能力。
+ * `qq` 工具：QQ 渠道唯一的模型侧收发面。
  *
- * 收发正文的默认通道是 IRC peer（模型直接 `write agent://qq-c2c-<openid>`），
- * 工具只做四件事：查 peer、发媒体（`write` 只能发文本）、看连接状态、起别名。
- * 常驻（loadMode=essential），否则模型看不到它。
+ * QQ 会话不是 omp 子会话，`write agent://…` 到不了它：回消息用 `send`、看完整
+ * 消息用 `log`，另有 list/status/media/alias/panel。常驻（loadMode=essential），
+ * 否则模型看不到它。
  */
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { ChannelStatus } from "./channel";
@@ -47,7 +47,7 @@ export function defineQqTool(pi: ExtensionAPI, getDeps: () => QqToolDeps | undef
 		name: "qq",
 		label: "QQ",
 		description:
-			"QQ 消息渠道。回消息默认用 write（path: agent://qq-c2c-<openid> / qq-group-<openid>）；本工具用于：list 查 peer、log 读最近若干条完整消息、media 发图片/视频/语音/文件（write 只能发文本）、status 看连接状态、alias 给长 openid 起人话名。入站卡片正文超过 8000 字符会被截断（出站不截断），要原文用 log。",
+			"QQ 消息渠道（外部聊天，不是 omp 子会话：write agent://… 到不了它）。回消息用 send（peer + text）；list 查已知会话、log 读最近若干条完整消息、media 发图片/视频/语音/文件、status 看连接状态、alias 给长 openid 起人话名。入站卡片正文超过 8000 字符会被截断（出站不截断），要原文用 log。模型/人在 QQ 里说的都得用本工具回，宿主不会代发。",
 		loadMode: "essential" as const,
 		approval: "write" as const,
 		parameters: z.object({
@@ -102,7 +102,10 @@ export function defineQqTool(pi: ExtensionAPI, getDeps: () => QqToolDeps | undef
 							content: [
 								{
 									type: "text" as const,
-									text: [`已知 QQ 会话 ${peers.length} 个（回消息：write path: "agent://<id>"）：`, ...peers.map(peer => `- ${describePeer(peer)}`)].join("\n"),
+									text: [
+										`已知 QQ 会话 ${peers.length} 个（回消息：{"action":"send","peer":"<id>","text":"<正文>"}）：`,
+										...peers.map(peer => `- ${describePeer(peer)}`),
+									].join("\n"),
 								},
 							],
 							details: { action: params.action, peers } satisfies QqToolDetails,

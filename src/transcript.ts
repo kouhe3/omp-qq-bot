@@ -1,9 +1,8 @@
 /**
  * 每个 QQ 会话一份「宿主会话文件格式」的转录。
  *
- * 目的：主会话里的 irc 卡片正文有上限（`inbound-text.ts` 的 `MAX_BODY_CHARS`），
- * 长消息看不全；这份文件保留**原文**，供 `/qq log`（人）、`qq log`（模型）与
- * Agent Hub 的转录视图（读 `sessionFile`）使用。
+ * 目的：注入主会话的卡片正文有上限（`inbound-text.ts` 的 `MAX_BODY_CHARS`），
+ * 长消息看不全；这份文件保留**原文**，供 `/qq log`（人）与 `qq log`（模型）查看。
  *
  * 格式（对着真实会话文件抄的）：
  *   {"type":"session","version":3,"id":"…","timestamp":"…","cwd":"…"}      ← 首行必须是合法 header

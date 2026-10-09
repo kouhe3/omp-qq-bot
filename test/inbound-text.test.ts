@@ -39,9 +39,11 @@ describe("peer id 编解码", () => {
 });
 
 describe("formatInboundBody", () => {
-	test("私聊：正文 + 署名", () => {
+	test("私聊：正文 + 署名 + 回复指引（模型必须显式发，渠道不代发）", () => {
 		// 显示名保留 openid 原始大小写（QQ 的 openid 是大写十六进制），便于人眼比对。
-		expect(formatInboundBody(event(), 5)).toBe("[私聊 A1B2C3] hello");
+		expect(formatInboundBody(event(), 5)).toBe(
+			'[私聊 A1B2C3] hello\n\n回复：qq 工具 {"action":"send","peer":"qq-c2c-a1b2c3","text":"<正文>"}',
+		);
 	});
 
 	test("群聊：带群/成员标识与引用消息", () => {
@@ -85,7 +87,12 @@ describe("formatInboundBody", () => {
 
 	test("超长正文截断并注明", () => {
 		const body = formatInboundBody(event({ content: "x".repeat(9_000) }), 5);
-		expect(body.length).toBeLessThan(8_100);
+		expect(body.length).toBeLessThan(8_200);
 		expect(body).toContain("内容过长已截断");
+	});
+
+	test("回复指引在正文被截断后依然完整（指引必须在最后）", () => {
+		const body = formatInboundBody(event({ content: "x".repeat(9_000) }), 5);
+		expect(body.endsWith('回复：qq 工具 {"action":"send","peer":"qq-c2c-a1b2c3","text":"<正文>"}')).toBe(true);
 	});
 });

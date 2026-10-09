@@ -6,11 +6,12 @@
  * （`handler timed out after 30000ms`）。渠道层现在给每类出网调用都套了上限。
  */
 import { describe, expect, test } from "bun:test";
+import type { InboundDelivery } from "../src/bridge";
 import { QqChannel } from "../src/channel";
 import type { QqBotConfig } from "../src/config";
 import { silentLogger } from "../src/log";
 import type { PeerDirectory, PeerRecord } from "../src/peers";
-import type { MediaSource, QqTransport } from "../src/types";
+import type { InboundEvent, MediaSource, OutboundTarget, QqTransport } from "../src/types";
 
 const PEER: PeerRecord = { id: "qq-c2c-abc", scope: "c2c", targetId: "ABC", displayName: "QQ私聊 ABC", lastSeen: 0 };
 
@@ -56,7 +57,7 @@ function channelWith(transport: Partial<QqTransport>, timeouts: { start?: number
 		config: config(),
 		transport: full,
 		peers: peers(),
-		deliver: async () => true,
+		deliver: () => {},
 		logger: silentLogger,
 		timeouts,
 	});
@@ -91,5 +92,73 @@ describe("QqChannel 出网预算", () => {
 		const on = channelWith({ isConnected: () => true });
 		await on.start();
 		expect(on.status().connected).toBe(true);
+	});
+});
+
+describe("QqChannel 入站", () => {
+	const event: InboundEvent = {
+		scope: "c2c",
+		targetId: "ABC",
+		senderId: "ABC",
+		content: "ping",
+		messageId: "m1",
+		timestamp: 5,
+	};
+
+	function inboundChannel(options: {
+		intercept?: (event: InboundEvent, peer: PeerRecord) => Promise<boolean>;
+	}) {
+		const deliveries: InboundDelivery[] = [];
+		const typing: OutboundTarget[] = [];
+		const transcripts: { peerId: string; text: string }[] = [];
+		const channel = new QqChannel({
+			config: config(),
+			transport: {
+				kind: "mock",
+				start: async () => {},
+				stop: async () => {},
+				sendText: async () => {},
+				sendMedia: async () => {},
+				sendTyping: async target => {
+					typing.push(target);
+				},
+			},
+			peers: peers(),
+			deliver: delivery => {
+				deliveries.push(delivery);
+			},
+			logger: silentLogger,
+			transcript: { record: (peerId, entry) => transcripts.push({ peerId, text: entry.text }) },
+			...(options.intercept ? { intercept: options.intercept } : {}),
+		});
+		return { channel, deliveries, typing, transcripts };
+	}
+
+	test("入站：渲染正文（含回复指引与 peer id）后交给注入面，私聊还开输入态", async () => {
+		const { channel, deliveries, typing } = inboundChannel({});
+		expect(await channel.handleInbound(event)).toBe("delivered");
+		expect(deliveries).toEqual([
+			{
+				messageId: "m1",
+				from: "qq-c2c-abc",
+				body: '[私聊 ABC] ping\n\n回复：qq 工具 {"action":"send","peer":"qq-c2c-abc","text":"<正文>"}',
+				ts: 5,
+			},
+		]);
+		expect(typing).toEqual([{ scope: "c2c", targetId: "ABC", msgId: "m1" }]);
+	});
+
+	test("命令被就地消费：不注入模型，但转录仍留原文", async () => {
+		const { channel, deliveries, transcripts } = inboundChannel({ intercept: async () => true });
+		expect(await channel.handleInbound(event)).toBe("handled");
+		expect(deliveries).toHaveLength(0);
+		expect(transcripts).toEqual([{ peerId: "qq-c2c-abc", text: "ping" }]);
+	});
+
+	test("空正文不入库：准入策略挡在更前面", async () => {
+		const { channel, deliveries, transcripts } = inboundChannel({});
+		expect(await channel.handleInbound({ ...event, content: "  " })).toBe("skipped");
+		expect(deliveries).toHaveLength(0);
+		expect(transcripts).toHaveLength(0);
 	});
 });

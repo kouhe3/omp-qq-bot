@@ -1,7 +1,7 @@
 /**
  * 端到端验证（不需要 QQ 凭据）：
- *   文件投递 QQ 消息 → mock 传输层 → peer 注册 → 主会话 irc:incoming 卡片 →
- *   模型 `write agent://qq-c2c-…` → mock 出站记录。
+ *   文件投递 QQ 消息 → mock 传输层 → 会话登记 → 主会话 qq:incoming 注入 →
+ *   模型调 `qq` 工具 action=send → mock 出站记录。
  *
  * 为什么用 RPC 模式而不是 `omp -p`：`-p` 的初始 prompt 会和「QQ 消息唤起的那一轮」
  * 抢同一轮（AgentBusyError），而空 stdin 会让进程在唤醒轮跑完前退出。RPC 模式
@@ -129,7 +129,7 @@ if (stderr.trim()) console.log(`--- stderr ---\n${stderr.trim().split("\n").slic
 const leftovers = readdirSync(inboxDir);
 check(leftovers.includes("001.json.done"), "mock 入站文件被消费", leftovers.join(","));
 
-// 2) 出站记录：模型是否用 IRC peer 路径回复
+// 2) 出站记录：模型是否用 qq 工具的 send 回复
 let outbox = "";
 try {
 	outbox = readFileSync(path.join(mockDir, "outbox.jsonl"), "utf8");
@@ -139,7 +139,7 @@ try {
 const outRecords = parseOutbox(outbox);
 const replies = outRecords.filter(record => record.op === "text" && record.targetId === PEER_TARGET);
 check(outRecords.some(record => record.op === "typing"), "私聊收到输入态（typing）");
-check(replies.length > 0, "模型通过 write agent://<peer> 出了站", JSON.stringify(outRecords));
+check(replies.length > 0, "模型通过 qq 工具 send 出了站", JSON.stringify(outRecords));
 check(
 	replies.some(record => /pong/i.test(record.text ?? "")),
 	"出站正文回应了 ping（含 pong）",
@@ -151,16 +151,16 @@ check(
 	JSON.stringify(replies.map(record => record.msgId)),
 );
 
-// 3) 会话转录：irc:incoming 卡片 + peer id
+// 3) 会话转录：qq:incoming 注入 + peer id + qq 工具调用
 const transcript = findTranscript(path.join(os.homedir(), ".omp", "agent", "sessions"), startedAt, `qqbot-e2e-${stamp}`);
 check(transcript !== undefined, "找到本次运行的会话转录");
 if (transcript) {
 	console.log(`转录：${transcript}`);
 	const text = readFileSync(transcript, "utf8");
-	check(text.includes("irc:incoming"), "转录里有 irc:incoming 卡片");
+	check(text.includes("qq:incoming"), "转录里有 qq:incoming 注入卡片");
 	check(text.includes(PEER_ID), `转录里有 peer id ${PEER_ID}`);
 	check(text.includes(INBOUND_TEXT), "转录里有原始 QQ 正文");
-	check(text.includes(`agent://${PEER_ID}`), "转录里有 write agent://<peer> 调用");
+	check(text.includes('"name":"qq"'), "转录里有 qq 工具调用（回消息路径）");
 }
 
 console.log(failures.length === 0 ? "\nE2E PASS" : `\nE2E FAIL（${failures.length}）：${failures.join(" / ")}`);
