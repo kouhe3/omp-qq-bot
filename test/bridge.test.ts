@@ -2,8 +2,9 @@
  * 入站注入面：`pi.sendMessage` 的参数形状与净化。
  *
  * 这是「QQ 消息怎么进上下文」的唯一入口，参数写错就是「收不到消息」——
- * 所以逐字钉住：空闲时唤起一轮靠 `deliverAs: "aside"`（宿主文档：
- * aside 在空闲会话上必然起一轮），显示靠 `display: true`。
+ * 所以逐字钉住：投递模式是 `deliverAs: "steer"`（宿主 `#dispatchCustomMessage`：
+ * 流式中 → `agent.steer(message)` 打断当前 run，空闲 + `triggerTurn` → 起一轮），
+ * 显示靠 `display: true`。改成 `aside` 会让入站不再打断正在跑的一轮。
  */
 import { describe, expect, test } from "bun:test";
 import { createHostSink, QQ_INCOMING_TYPE } from "../src/bridge";
@@ -30,7 +31,7 @@ function sinkWith(logger: QqLogger = silentLogger) {
 const delivery = (body: string) => ({ messageId: "m1", from: "qq-c2c-abc", body, ts: 1 });
 
 describe("createHostSink", () => {
-	test("注入成 aside + triggerTurn 的 qq:incoming 自定义消息", () => {
+	test("注入成 steer + triggerTurn 的 qq:incoming 自定义消息", () => {
 		const { sink, captured } = sinkWith();
 		sink(delivery("[私聊 A1B2] 你好"));
 		expect(captured).toHaveLength(1);
@@ -40,7 +41,7 @@ describe("createHostSink", () => {
 			display: true,
 			attribution: "agent",
 		});
-		expect(captured[0]?.options).toEqual({ deliverAs: "aside", triggerTurn: true });
+		expect(captured[0]?.options).toEqual({ deliverAs: "steer", triggerTurn: true });
 	});
 
 	test("剥掉转义/控制字符（正文会进不做转义的 TUI 组件）", () => {

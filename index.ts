@@ -5,7 +5,7 @@
  *   config → PeerDirectory(会话目录) → transport(SDK 或 mock) → QqChannel
  *
  * 与宿主之间只有两个面：
- *   入站：`pi.sendMessage(..., { deliverAs: "aside", triggerTurn: true })`（src/bridge.ts）
+ *   入站：`pi.sendMessage(..., { deliverAs: "steer", triggerTurn: true })`（src/bridge.ts）
  *   出站：`qq` 工具与 `/qq send` 命令（QQ 会话不是 omp 子会话，不注册进 AgentRegistry）
  *
  * 生命周期：主会话 session_start 启动，session_shutdown 停止并落盘 peer 列表；

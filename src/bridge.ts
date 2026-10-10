@@ -1,9 +1,15 @@
 /**
  * 入站 QQ 消息 → 宿主主会话的注入。
  *
- * 走宿主扩展 API 的 `pi.sendMessage`（`deliverAs: "aside"`）：会话空闲时它按一条
- * 带 `triggerTurn` 的注入唤起一轮，流式中则在下一个 step 边界作为非打断 aside 落地
- * ——正是渠道需要的行为，而且这是宿主给扩展准备的公开面。
+ * 走宿主扩展 API 的 `pi.sendMessage`（`deliverAs: "steer"`），与 omp IRC 对 subagent
+ * 的入站一致（`IrcBridge.deliver`：流式中 `agent.steer(...)` / 打断队列，空闲 `wakeForIrc`
+ * 起一轮）。宿主侧分派见 `AgentSession.#dispatchCustomMessage`：
+ *   流式中 → `agent.steer(message)`，作为 live steer 插进当前 run（**打断**当前回合）；
+ *   空闲   → `triggerTurn` 起一轮。
+ * 所以端到端只调一次 `sendMessage`，状态由宿主判定，扩展不必自己看 isStreaming。
+ *
+ * 代价（有意取舍）：QQ 来消息会打断正在跑的一轮——这正是渠道想要的语义（对方在等回话，
+ * 不该排在当前回合之后），但它不是「静默塞进上下文」：主会话上正在做的事会被切到。
  *
  * **为什么不走 IRC**：上游 omp 的 IRC（`IrcBus` / `deliverIrcMessage` /
  * `irc:incoming` 卡片）是给 omp 内部 agent 之间通信设计的，不是给外部渠道准备的。
@@ -35,7 +41,7 @@ export const QQ_INCOMING_TYPE = "qq:incoming";
 export interface InboundInjector {
 	sendMessage(
 		message: { customType: string; content: string; display: boolean; attribution: "agent" },
-		options: { deliverAs: "aside"; triggerTurn: boolean },
+		options: { deliverAs: "steer"; triggerTurn: boolean },
 	): void;
 }
 
@@ -55,10 +61,11 @@ export function createHostSink(options: HostSinkOptions): (delivery: InboundDeli
 			options.logger.warn("QQ 入站正文为空，未注入", { from: delivery.from });
 			return;
 		}
-		// display：人在 TUI 里看得见这条入站；aside + triggerTurn：空闲时唤起一轮。
+		// display：人在 TUI 里看得见这条入站；steer + triggerTurn：流式中打断当前 run，
+		// 空闲时起一轮（判定在宿主侧，见文件头）。
 		options.inject.sendMessage(
 			{ customType: QQ_INCOMING_TYPE, content, display: true, attribution: "agent" },
-			{ deliverAs: "aside", triggerTurn: true },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 	};
 }

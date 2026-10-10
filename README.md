@@ -4,7 +4,7 @@
 
 **刻意不接 IRC**：上游 omp 的 IRC（`IrcBus` / `deliverIrcMessage` / `irc:incoming` / `agent://<peer>`）是给 omp 内部 agent 之间通信设计的，不是给外部渠道准备的。借用它会把渠道卷进一串不相干的语义：`write agent://all` 广播会把外部渠道也算成收件人、Agent Hub 会把渠道端点当真实会话去 attach、`history://` 会先读替身的空 `messages`。这条渠道只需要「收得进来、发得出去」两个面，所以：
 
-- **入站**：`pi.sendMessage(customType: "qq:incoming", { deliverAs: "aside", triggerTurn: true })`——会话空闲时唤起一轮，流式中在下一个 step 边界作为非打断 aside 落地；
+- **入站**：`pi.sendMessage(customType: "qq:incoming", { deliverAs: "steer", triggerTurn: true })`——流式中作为 live steer **打断**当前 run，空闲时唤起一轮（与 omp IRC 对 subagent 的入站一致：`IrcBridge.deliver` 流式中 `agent.steer(...)`、空闲 `wakeForIrc`）；
 - **出站**：`qq` 工具（模型）与 `/qq send` 命令（人/daemon）——QQ 会话不是 omp 子会话，**不注册进 AgentRegistry**。
 
 代价（有意取舍）：宿主对主 agent 不做任何代发，模型必须显式调用发送面；一轮结束对方还没收到时由 `replyFallback` 兜底（§6.3）。
@@ -34,7 +34,7 @@ QQ 用户/群 ◀──HTTP── SDK ◀── qq 工具 send / 命令 ◀─�
 |---|---|---|
 | 私聊对象（user openid） | 会话 `qq-c2c-<openid>` | 小写、无 `:`/`/`（会出现在工具参数、文件名与 TUI 文本里） |
 | 群（group openid） | 会话 `qq-group-<openid>` | 群成员是消息正文里的署名，不是新会话 |
-| 入站消息 | `qq:incoming` 自定义卡片 | 扩展自己注入（`src/bridge.ts`），空闲时唤起一轮，流式中作为 aside |
+| 入站消息 | `qq:incoming` 自定义卡片 | 扩展自己注入（`src/bridge.ts`），空闲时唤起一轮，流式中打断当前 run |
 | 出站 | QQ 被动回复（带 `msg_id`） | `qq` 工具 send / `/qq send`；SDK 自动递增 `msg_seq` |
 
 ### 与宿主之间只有两个面
@@ -46,9 +46,11 @@ omp 没有给外部渠道留注册口（全仓无 `registerChannel`/`channelAdap
 // 都会把工厂重绑到新会话，所以 runtime 里存的是可变对象、方法跟着换代（`inject.sendMessage`）
 pi.sendMessage(
   { customType: "qq:incoming", content, display: true, attribution: "agent" },
-  { deliverAs: "aside", triggerTurn: true },
+  { deliverAs: "steer", triggerTurn: true },
 );
 ```
+
+- 投递模式由宿主按 `isStreaming` 分派（`AgentSession.#dispatchCustomMessage`）：流式中 `deliverAs: "steer"` → `agent.steer(message)` 打断当前 run；空闲 → `triggerTurn` 起一轮。同一套 `steer` 语义也是 IRC 入站用的，渠道不必自己判断会话状态。
 
 - 投递**没有失败分支**：宿主把 `sendMessage` 的错误收敛进自己的错误通道，扩展侧看不到回执——所以渠道不再需要「暂存待投」队列（旧版为 `deliverIrcMessage` 返回 false 而写）。
 - `attribution: "agent"`：宿主的 `attribution` 是「这条消息谁发起的」记账口径（只有 `"user"` / `"agent"` 两个值），并且只有 `"user"` 才被宿主算成「用户输入」（`clearQueue` 的编辑器回填、最近用户活动时间都只认它）。QQ 入站虽然是外面的人在说话，但它在 omp 里不是**本机操作者**敲的字——回填进操作者的编辑器、拿它刷新「最近用户活动」都是错的，所以入站卡片与 `qq:reply-reminder` 一律标 `"agent"`。
@@ -207,7 +209,7 @@ e2e 断言：两个进程、一条入站 → **恰好一条回复、恰好一个
 
 | 模式 | 行为 |
 |---|---|
-| `remind`（默认） | 注入一条 aside 提醒（`qq:reply-reminder`），**同一个入站只提醒一次**，避免与模型 ping-pong |
+| `remind`（默认） | 注入一条 aside 提醒（`qq:reply-reminder`）——这里**故意不用入站的 `steer`**：提醒发生在 `agent_end`（一轮已经结束，没有可打断的 run），`aside` 在空闲会话上照样起一轮，没必要再抢一次；**同一个入站只提醒一次**，避免与模型 ping-pong |
 | `relay` | 直接把该轮最后一段助手正文发给对方（与宿主对子 agent 的 wake-relay 同构），对方永远不至于收不到话 |
 | `off` | 只记日志 |
 
