@@ -26,6 +26,20 @@ describe("PeerDirectory", () => {
 		expect(peers.get("qq-c2c-a1b2c3")).toMatchObject({ lastMsgId: "m2", lastSeen: 2 });
 	});
 
+	test("describePeer 显示前净化：别名里的 ESC/OSC 不进运维者终端（SEC-001）", () => {
+		const peers = new PeerDirectory({ limit: 10 });
+		const peer = peers.ensure(inboundEvent());
+		// 别名可以由 QQ 侧 /alias、模型 qq alias 或 TUI 设置，而 /qq list 把它原样打进终端。
+		peers.alias(peer.id, "\u001b]0;pwned\u0007伪造\u001b[2J行");
+		const line = describePeer(peers.get(peer.id)!);
+		expect(line.includes("\u001b")).toBe(false);
+		expect(line.includes("\u0007")).toBe(false);
+		// OSC/CSI 的载荷整段丢掉（"0;pwned" 是标题，不是正文），裸控制字符也丢。
+		expect(line).toContain("qq-c2c-a1b2c3 私聊（伪造行）");
+		// 原始别名仍留在 peer 记录里：净化只发生在显示口径，落盘数据不变。
+		expect(peers.get(peer.id)?.alias).toBe("\u001b]0;pwned\u0007伪造\u001b[2J行");
+	});
+
 	test("resolve 支持 id / 原始 openid / 别名 / 显示名，且大小写不敏感", () => {
 		const peers = new PeerDirectory({ limit: 10 });
 		peers.ensure(inboundEvent({ targetId: "A1B2C3" }));

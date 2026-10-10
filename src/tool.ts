@@ -10,6 +10,7 @@ import type { ChannelStatus } from "./channel";
 import type { QqLogger } from "./log";
 import type { PanelInstallResult } from "./panels";
 import { describePeer, type PeerDirectory, type PeerRecord } from "./peers";
+import { stripControl } from "./sanitize";
 import { formatTranscriptDigest, type TranscriptEntry } from "./transcript";
 import type { MediaKind } from "./types";
 
@@ -161,8 +162,11 @@ export function defineQqTool(pi: ExtensionAPI, getDeps: () => QqToolDeps | undef
 						const peer = params.peer ? deps.peers.resolve(params.peer) : undefined;
 						if (!peer) throw new Error(`找不到 QQ 会话：${params.peer ?? "(未提供 peer)"}`);
 						if (!deps.peers.alias(peer.id, params.name ?? "")) throw new Error(`设置别名失败：${peer.id}`);
+						// 回显过 stripControl：工具结果会进 TUI 转录，而本条正文来自模型（可能被入站消息
+						// 提示注入影响），别让 ESC/OSC 从这里进终端（见 src/sanitize.ts 的 SEC-001）。
+						const shown = stripControl(params.name ?? "");
 						return {
-							content: [{ type: "text" as const, text: `已把 ${peer.id} 标记为「${params.name ?? ""}」` }],
+							content: [{ type: "text" as const, text: `已把 ${peer.id} 标记为「${shown}」` }],
 							details: { action: params.action, peers: [peer] } satisfies QqToolDetails,
 						};
 					}

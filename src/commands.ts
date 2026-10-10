@@ -87,6 +87,17 @@ export function parseSlash(text: string): ParsedSlash | undefined {
 	return { name, args: raw ? raw.split(/\s+/).filter(Boolean) : [], raw, usageQuery };
 }
 
+/**
+ * 渠道保留名：本扩展自己的管理面（`/qq connect|disconnect|send|allow|…`）。
+ *
+ * 为什么不许从 QQ 侧转发回来：`pi.getCommands()` 会返回扩展注册的命令，于是
+ * `commands.forward: ["qq"]` 就等于把渠道管理口令发给了外部渠道——QQ 侧用户能
+ * `/qq send <别的 peer> 正文`（跨会话外发）、`/qq disconnect`（掐掉渠道）、
+ * `/qq allow <自己>`（自我授权）。这是「外部渠道 → 渠道管理面」的提权路径，
+ * 配置写错也不该生效，所以硬拦。
+ */
+const RESERVED_FORWARD_NAMES: Record<string, true> = { qq: true };
+
 export class SlashRouter {
 	readonly #deps: SlashDeps;
 	readonly #commands = new Map<string, SlashCommand>();
@@ -188,6 +199,11 @@ export class SlashRouter {
 		] satisfies SlashCommand[]) {
 			this.#commands.set(command.name, command);
 		}
+		// 配置里写了保留名也别静默失效：启动时说清为什么不生效。
+		const refused = deps.config.commands.forward.filter(name => RESERVED_FORWARD_NAMES[name.toLowerCase()] === true);
+		if (refused.length > 0) {
+			deps.logger.warn("commands.forward 含渠道保留命令，已拒绝转发", { names: refused });
+		}
 	}
 
 	/** 本路由认识的命令名。 */
@@ -254,7 +270,10 @@ export class SlashRouter {
 			if (!config.allowFrom.some(openid => openid.toLowerCase() === sender)) return false;
 		}
 		// 只拦我们认识的命令与转发白名单；其余 `/xxx` 按普通消息处理（用户可能只是打错字）。
-		return this.#commands.has(name) || config.forward.includes(name);
+		if (this.#commands.has(name)) return true;
+		// 渠道保留名不回灌（见 RESERVED_FORWARD_NAMES）：外部渠道不得触达渠道管理面。
+		if (RESERVED_FORWARD_NAMES[name] === true) return false;
+		return config.forward.includes(name);
 	}
 
 	helpText(): string {

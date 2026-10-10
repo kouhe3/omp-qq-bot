@@ -30,6 +30,7 @@ import { DEFAULT_CHANNEL_TIMEOUTS, withTimeout } from "./src/timeout";
 import { formatTranscriptDigest, PeerTranscripts } from "./src/transcript";
 import { encodePeerId } from "./src/peer-id";
 import { lastAssistantText, ReplyGuard, runReplyFallback } from "./src/reply-guard";
+import { stripControl } from "./src/sanitize";
 import { applyQqStatus, QQ_STATUS_KEY, type StatusUiHost } from "./src/status";
 import { defineQqTool, type QqToolDeps } from "./src/tool";
 import { MockTransport } from "./src/transports/mock";
@@ -109,7 +110,8 @@ interface MainSessionRegistry {
 
 function writePeers(target: QqRuntime, snapshot: unknown): void {
 	try {
-		writeFileSync(target.peerFile, JSON.stringify(snapshot, null, "\t"), "utf8");
+		// POSIX：0600（表里是 openid，属个人信息）；Windows 忽略 mode。
+		writeFileSync(target.peerFile, JSON.stringify(snapshot, null, "\t"), { encoding: "utf8", mode: 0o600 });
 	} catch (error) {
 		target.logger.warn("QQ peer 列表落盘失败", { error: error instanceof Error ? error.message : String(error) });
 	}
@@ -142,7 +144,7 @@ function ensureRuntime(pi: ExtensionAPI, ctx: ExtensionContext): QqRuntime {
 	const peerFile = path.join(config.stateDir, PEER_FILENAME);
 	const lockFile = path.join(config.stateDir, "qqbot.lock");
 	try {
-		mkdirSync(config.stateDir, { recursive: true });
+		mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
 	} catch (error) {
 		logger.warn(`QQ 状态目录不可用：${config.stateDir}`, {
 			error: error instanceof Error ? error.message : String(error),
@@ -477,7 +479,8 @@ function persistCommandConfig(target: QqRuntime): void {
 	}
 	const { enabled, inGroups, allowFrom, forward, panel } = target.config.commands;
 	raw.commands = { enabled, inGroups, allowFrom, forward, panel };
-	writeFileSync(target.config.configPath, `${JSON.stringify(raw, null, "\t")}\n`, "utf8");
+	// 这份文件里有 appSecret（若写在文件里）与命令白名单：POSIX 下收紧到 0600。
+	writeFileSync(target.config.configPath, `${JSON.stringify(raw, null, "\t")}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 /** `/qq allow <peer id|openid>` / `/qq allow clear`：白名单落盘并即时生效。 */
@@ -527,7 +530,10 @@ export default function (pi: ExtensionAPI): void {
 			const { verb: rawVerb, restRaw } = splitVerb(args);
 			const verb = rawVerb || "status";
 			const rest = restRaw ? restRaw.split(/\s+/) : [];
-			const notify = (text: string, type: "info" | "warning" | "error" = "info"): void => ctx.ui.notify(text, type);
+			// 通知里会掺进 peer 别名、平台错误文本等不可信内容，而 `ctx.ui.notify` 一路到 pi-tui 的
+			// Text 组件不做转义（见 src/sanitize.ts 的 SEC-001）：统一在这里净化，别逐处记得。
+			const notify = (text: string, type: "info" | "warning" | "error" = "info"): void =>
+				ctx.ui.notify(stripControl(text), type);
 			if (verb === "help" || verb === "?") {
 				notify(QQ_HELP);
 				return;

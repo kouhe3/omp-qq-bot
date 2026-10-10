@@ -13,6 +13,7 @@
  * - 快照进 `<stateDir>/qqbot-peers.json`，进程重启后 id 与别名不变。
  */
 import { defaultDisplayName, encodePeerId } from "./peer-id";
+import { stripControl } from "./sanitize";
 import type { InboundEvent, PeerScope } from "./types";
 
 export interface PeerRecord {
@@ -32,12 +33,16 @@ export interface PeerRecord {
 /**
  * peer 的一行人话。**TUI 的 `/qq list`、QQ 侧 `/list`、工具的 `qq list` 共用这一份**——
  * 之前两处各写一遍，字段已经漂了（一边有 scope、另一边有 lastSeen）。
+ *
+ * 回来前过 `stripControl`：别名可以由 QQ 侧 `/alias`、模型 `qq alias`、或 TUI 设置，
+ * 而这一行会被 `ctx.ui.notify` 原样打进运维者终端（那条路径不转义，见 src/sanitize.ts
+ * 的 SEC-001）。别名里的 ESC/OSC 能让对方操纵终端（改标题、OSC 52 写剪贴板、伪造输出行）。
  */
 export function describePeer(peer: PeerRecord): string {
 	const scope = peer.scope === "c2c" ? "私聊" : "群";
 	const alias = peer.alias ? `（${peer.alias}）` : "";
 	const when = new Date(peer.lastSeen).toISOString().replace("T", " ").slice(0, 16);
-	return `${peer.id} ${scope}${alias} · 最近活跃 ${when}`;
+	return stripControl(`${peer.id} ${scope}${alias} · 最近活跃 ${when}`);
 }
 
 export interface PeerDirectoryOptions {

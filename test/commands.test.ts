@@ -181,13 +181,21 @@ describe("SlashRouter", () => {
 	});
 
 	test("转发白名单命中时交给宿主，未命中时明确回绝", async () => {
-		const hit = makeRouter({ commands: { forward: ["qq"] }, forwardable: ["qq"] });
-		expect(await hit.router.handle(event({ content: "/qq list" }), PEER, hit.reply)).toBe("forwarded");
-		expect(hit.forwarded).toEqual(["/qq list"]);
+		const hit = makeRouter({ commands: { forward: ["tan"] }, forwardable: ["tan"] });
+		expect(await hit.router.handle(event({ content: "/tan 帮我看看" }), PEER, hit.reply)).toBe("forwarded");
+		expect(hit.forwarded).toEqual(["/tan 帮我看看"]);
 
-		const miss = makeRouter({ commands: { forward: ["qq"] } });
-		expect(await miss.router.handle(event({ content: "/qq list" }), PEER, miss.reply)).toBe("handled");
+		const miss = makeRouter({ commands: { forward: ["tan"] } });
+		expect(await miss.router.handle(event({ content: "/tan 帮我看看" }), PEER, miss.reply)).toBe("handled");
 		expect(miss.replies[0]).toContain("宿主没有这个命令");
+	});
+
+	test("渠道保留名 qq 不生效于转发白名单：外部渠道不得触达渠道管理面", async () => {
+		const h = makeRouter({ commands: { forward: ["qq"] }, forwardable: ["qq"] });
+		// 配置里写了也无所谓：按普通消息处理（ignored），转发面一次都没被调用、也没有回执。
+		expect(await h.router.handle(event({ content: "/qq disconnect" }), PEER, h.reply)).toBe("ignored");
+		expect(h.forwarded).toEqual([]);
+		expect(h.replies).toHaveLength(0);
 	});
 
 	test("群聊默认禁用命令；打开 inGroups 后可用", async () => {

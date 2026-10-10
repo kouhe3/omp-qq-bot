@@ -63,7 +63,7 @@ pi.sendMessage(
 cd ~/.omp/agent/extensions/tencent_qq_bot
 bun install
 bun x tsc --noEmit   # 类型检查
-bun test             # 123 项单测
+bun test             # 125 项单测
 bun run e2e          # 九段端到端（不需要 QQ 凭据；e2e:tui / e2e:log 起真 TUI）
 ```
 
@@ -93,7 +93,8 @@ bun run e2e          # 九段端到端（不需要 QQ 凭据；e2e:tui / e2e:log
 | `requireMention` | `true` | 不 @ 的群消息看不到（QQ 平台本身也不推未 @ 消息） |
 | `groups` | `"*"` | 靠 @ 门控；想收窄填群白名单 |
 | `commands.inGroups` | `false` | 群里任何人都能发命令太危险，默认只在私聊可用 |
-| `commands.forward` | `[]` | 不把 omp 命令暴露给 QQ（omp 命令太多，见 §6） |
+| `commands.allowFrom` | `[]` | **空 = 私聊不限**：谁能给机器人发私聊，谁就能用 `/stop`（打断当前一轮）、`/compact`（压缩你的上下文）、`/quiet`、`/alias`。要收窄就填允许的 openid（见 §7） |
+| `commands.forward` | `[]` | 不把 omp 命令暴露给 QQ（omp 命令太多，见 §6）；渠道保留名 `qq` 一律拒绝转发（§9） |
 | `commands.panel` | `false` | 不擅自产生平台侧状态；要装用 `/qq panel` |
 | `replyFallback` | `"remind"` | 见 §6 |
 
@@ -256,11 +257,19 @@ e2e 怎么钉住它（`test/e2e-reply-fallback.ts`）：把兜底设成最敏感
 | 工具审批，有 UI 但没人按 | 一直等（审批对话框**没有超时**） | `wrapper.ts:401` |
 | `ask` | `ask.timeout` 默认 **0（禁用）**，可设 15/30/…s 到点自动选推荐项；plan mode 强制禁用；无 UI 时连 `ask` 工具都不注册 | `settings.ts:1118`、`ask.ts:577,696` |
 
-结论与设计约束：**审批人唯一**（谁持有会话 UI 谁批，QQ 只做 ingress，绝不做 approver）；`tool_approval_requested/_resolved` 对扩展只是**观察事件**，没有答复通道，所以 QQ 侧一律靠"只放行无副作用命令 + `commands.allowFrom` 白名单 + 写类工具保持 `approval:"write"`"。参考实现：robomp（omp 自带 GitHub bot，`python/robomp/`）跑 `omp --mode rpc`，客户端 `auto_handle_ui_requests()` 把 confirm 默认判 False、select/input/editor 直接 cancel，再用任务硬超时（默认 2400s）兜底——**无人应答一律收敛，不挂起**。
+结论与设计约束：**审批人唯一**（谁持有会话 UI 谁批，QQ 只做 ingress，绝不做 approver）；`tool_approval_requested/_resolved` 对扩展只是**观察事件**，没有答复通道。渠道侧的控制面因此收成三条，边界逐条写清（别按「QQ 侧命令都是安全的」读）：
+
+| 控制面 | 实际边界 |
+|---|---|
+| 写类工具 | `qq` 工具保持 `approval:"write"`；审批人只有会话 UI 持有者（无 UI 时宿主 fail-closed） |
+| QQ 侧斜杠命令 | **私聊默认不限**：`/help`、`/status`、`/list`、`/ping`、`/usage` 只读，而 `/stop`（打断你正在跑的一轮）、`/compact`（压缩你的上下文）、`/quiet`（静音本会话）、`/alias`（改别名）**有副作用**。谁能给机器人发私聊，谁就能用这四条 → 要收窄就填 `commands.allowFrom`；群聊默认整层关闭（`commands.inGroups=false`） |
+| 命令转发 | `commands.forward` 默认空；其中**渠道保留名 `qq` 一律拒绝转发**（外部渠道不得触达渠道管理面，见 §9） |
+
+参考实现：robomp（omp 自带 GitHub bot，`python/robomp/`）跑 `omp --mode rpc`，客户端 `auto_handle_ui_requests()` 把 confirm 默认判 False、select/input/editor 直接 cancel，再用任务硬超时（默认 2400s）兜底——**无人应答一律收敛，不挂起**。
 
 ## 8. 验证
 
-`bun test`（123 项）：准入策略、会话目录（登记/淘汰/别名/持久化自洽）、正文格式化（含回复指引与截断顺序）、斜杠命令路由、`/qq` 参数切分（verb + 原样余量、引用候选与「最短命中」、多行正文不被压平）、单实例锁（含只读 `peekBotLock`、`mkdir`→`meta` 创建窗口与 `touch` 刷新目录心跳）、reply guard、状态栏文案、配置加载（文件/环境变量优先级、`QQBOT_CONFIG_PATH`）、渠道出网预算（含「transport 永不 resolve 也不挂死」的回归）、入站注入面（`sendMessage` 参数形状 + 净化）、渠道入站编排、转录格式与终端净化。
+`bun test`（125 项）：准入策略、会话目录（登记/淘汰/别名/持久化自洽、`describePeer` 显示前净化）、正文格式化（含回复指引与截断顺序）、斜杠命令路由（含渠道保留名 `qq` 拒绝转发）、`/qq` 参数切分（verb + 原样余量、引用候选与「最短命中」、多行正文不被压平）、单实例锁（含只读 `peekBotLock`、`mkdir`→`meta` 创建窗口与 `touch` 刷新目录心跳）、reply guard、状态栏文案、配置加载（文件/环境变量优先级、`QQBOT_CONFIG_PATH`）、渠道出网预算（含「transport 永不 resolve 也不挂死」的回归）、入站注入面（`sendMessage` 参数形状 + 净化）、渠道入站编排、转录格式与终端净化。
 
 `bun run e2e` 九段（真实 omp 进程 + 模型，走 `mock` 传输层落盘收发，不需要 QQ 凭据）：
 
@@ -283,7 +292,10 @@ e2e 怎么钉住它（`test/e2e-reply-fallback.ts`）：把兜底设成最敏感
 - 未接的场景：QQ 频道（guild）/频道私信、Webhook 传输（配置位已留）、定时主动推送、内联键盘按钮与审批（omp 有自己的审批流，不做双份）。
 - 入站投递是 fire-and-forget：宿主的 `sendMessage` 不返回「是否真的起了一轮」，扩展侧也没有失败回调——投出去就算投出去（旧版为 IRC 的 `deliverIrcMessage` 返回值维护过一条「暂存待投」队列，已随 IRC 一起去掉）。
 - **真实 QQ 网关路径（`transport: websocket`）尚未用真实凭据验证**；SDK 调用面按官方文档与 SDK 类型实现，行为未在真机确认。指令面板注册同理（REST 形状已按官方文档实现，未真机跑过）。
-- 内建 TUI 命令无法转发（§6.2），`commands.forward` 默认空——一旦加入 `qq`，QQ 侧白名单用户就能用 `/qq send <别的 peer> 正文` 跨会话发送、乃至 `/qq disconnect`（§7 的审批边界同理，放开前先想清楚）。
+- 内建 TUI 命令无法转发（§6.2），`commands.forward` 默认空；其中**渠道保留名 `qq` 一律不转发**（`src/commands.ts` 的 `RESERVED_FORWARD_NAMES`，启动时对配错的项 warn 一次）。不设这条的话，`pi.getCommands()` 会把扩展自己的 `qq` 当宿主命令，于是 `forward: ["qq"]` 等于把渠道管理口令交给外部渠道：`/qq send <别的 peer> 正文`（跨会话外发）、`/qq disconnect`（掐渠道）、`/qq allow <自己>`（自我授权）。
+- `qq` 工具的 `media` 按调用方给的 `path` 发文件，**不做目录白名单**（有意取舍：媒体常在任意位置；工具有 `approval:"write"`，运维者可拒）。风险面是「入站消息提示注入 → 模型把任意本地文件发到对面」；要收窄就在 `src/tool.ts` 加允许根目录校验（resolve 符号链接后必须落在 cwd/agentDir/临时目录内、常规文件、带大小上限）。
+- 入站**不限流**（有意取舍）：QQ 平台侧对主动消息有限频，但入站刷屏没有本地闸门，而每条入站都以 `steer` 注入 —— 因此刷屏会反复打断当前一轮。要防护就加每 peer 令牌桶（`src/policy.ts` 或 `QqChannel.handleInbound`）。
+- 落盘的个人数据：`<stateDir>/qqbot-peers.json`（openid、别名、最近入站消息 id）与 `<stateDir>/qqbot-transcripts/*.jsonl`（**完整聊天原文**，含群里其他人的发言）。保留策略：peer 表按 `peerLimit`（默认 200，按最近活跃淘汰）；每份转录 4MB 轮转成「最后 512KB 的滚动窗口」，**没有 TTL**。POSIX 下状态目录 0700 / 文件 0600（Windows 忽略 mode，等于当前用户 ACL）。删除路径目前只有手工：`/qq disconnect` 之后删这两个路径（peer 表删掉＝失去 id/别名与被动回复凭据，不影响 QQ 平台侧数据）。
 - 输入态保活靠 `ctx.setInterval`（裸定时器抛错会拆会话，已避开）。
 
 ## 10. 文件结构
@@ -308,5 +320,5 @@ src/tool.ts             qq 工具
 src/lock.ts             单实例锁（acquire / 只读 peek）
 src/transports/sdk.ts   真实 QQ 网关（官方 SDK + 中间件链）
 src/transports/mock.ts  文件落盘传输层（e2e/离线联调）
-test/                   123 项单测 + 九段 e2e（真 TUI、完整消息、真实 sdk 路径守卫）
+test/                   125 项单测 + 九段 e2e（真 TUI、完整消息、真实 sdk 路径守卫）
 ```
