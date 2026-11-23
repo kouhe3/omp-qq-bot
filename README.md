@@ -172,7 +172,7 @@ QQ 侧斜杠命令（客户端拦截）：`/help`、`/status`、`/list`、`/alia
 
 指令面板是**只创建不更新**的（`POST /v2/panels` 幂等按 `remark` 查重）：命令改名后已注册的面板里仍是旧条目，需要先在管理端删掉旧面板再 `/qq panel`。
 
-## 6. 五个「平台/宿主限制 → 设计决定」
+## 6. 六个「平台/宿主限制 → 设计决定」
 
 ### 6.1 单实例锁（多开 omp 会怎样）
 
@@ -248,6 +248,23 @@ e2e 怎么钉住它（`test/e2e-reply-fallback.ts`）：把兜底设成最敏感
 所以 `src/transcript.ts` 写 assistant 条目时带一份**零成本且字段全**的 `usage`（渠道正文没有 token 计费口径）。
 
 **Agent Hub 里看不到 QQ 会话**：会话不注册进 AgentRegistry，Hub 的 roster 自然没有它（这是刻意的——见开头「刻意不接 IRC」）。看消息走 §4 的两个入口，真 TUI 断言在 `test/e2e-log.ts`。
+
+### 6.6 入站幂等：平台会重推同一条消息
+
+QQ 不保证 at-most-once：网络重试、重连重叠、断线后成批补投，都会让同一条消息第二次到达（SDK `USAGE.md` 原话：「机器人重连可能造成同一条消息重复回调，业务侧自己做幂等」）。SDK 自带的 `messageFilter()` 只按 `messageId` 在 **5s / 最近 1000 条**的窗口里去重，而重放可以几小时后成批到达——实测里 1001 条之后连 5s 前的 id 也会被淘汰，那道拦不住。
+
+所以渠道层自己记一份幂等表（`src/inbound-dedupe.ts`），键取两样、命中任一即丢：
+
+| 键 | 命中场景 |
+|---|---|
+| `messageId` | 同一条消息重推，id 不变 |
+| `scope\|targetId\|senderId\|timestamp\|正文哈希` | 重投换了新 id 也能认出来；同发送者、同一秒、同正文的两条本来就该合并 |
+
+- 保留 **24 小时 / 最多 4096 条**：重放按小时计，不是按秒计；
+- 只在**进程内**（runtime 是进程级的，`/qq connect` 重连不清表）。重启不保留——但重启后 SDK 不做 RESUME（没开 `sessionPersistence`），平台也不会重放；
+- 丢弃发生在**准入策略之后、peer 登记/转录/命令拦截之前**：重复消息不进上下文、不重复执行 `/xxx`、不重复登记待回复。
+
+回归：`test/inbound-dedupe.test.ts`（键语义/TTL/容量）、`test/channel.test.ts`（重复入站只投递一次）、`test/e2e-dedup.ts`（同一个 `messageId` 两份入站 → 恰好一次 `qq:incoming`、恰好一条回复）。
 
 ## 7. 审批与阻塞（与 QQ 的边界）
 

@@ -161,4 +161,26 @@ describe("QqChannel 入站", () => {
 		expect(deliveries).toHaveLength(0);
 		expect(transcripts).toHaveLength(0);
 	});
+
+	test("平台重推同一条消息：只投递一次，重复的连转录都不记", async () => {
+		const { channel, deliveries, transcripts } = inboundChannel({});
+		expect(await channel.handleInbound(event)).toBe("delivered");
+		expect(await channel.handleInbound({ ...event })).toBe("duplicate");
+		expect(deliveries).toHaveLength(1);
+		expect(transcripts).toHaveLength(1);
+	});
+
+	test("重投换了新 messageId（同发送者/同秒/同正文）：仍按重复丢掉", async () => {
+		const { channel, deliveries } = inboundChannel({});
+		expect(await channel.handleInbound(event)).toBe("delivered");
+		expect(await channel.handleInbound({ ...event, messageId: "m1-resend" })).toBe("duplicate");
+		expect(deliveries).toHaveLength(1);
+	});
+
+	test("同一句正文但时间戳不同：是两条真消息，都投递", async () => {
+		const { channel, deliveries } = inboundChannel({});
+		expect(await channel.handleInbound(event)).toBe("delivered");
+		expect(await channel.handleInbound({ ...event, messageId: "m2", timestamp: event.timestamp + 1 })).toBe("delivered");
+		expect(deliveries).toHaveLength(2);
+	});
 });

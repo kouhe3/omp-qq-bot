@@ -19,6 +19,16 @@ import type { InboundEvent, MediaSource, OutboundTarget, QqTransport } from "../
 export const MOCK_INBOX_DIRNAME = "inbox";
 export const MOCK_OUTBOX_FILENAME = "outbox.jsonl";
 
+/**
+ * 文件里没写 `messageId` 时的兜底 id：同一毫秒内读两份文件也必须不同，
+ * 否则渠道层的幂等表（src/inbound-dedupe.ts）会把它们当成同一条消息。
+ */
+let fallbackSeq = 0;
+function fallbackMessageId(): string {
+	fallbackSeq += 1;
+	return `mock-${Date.now()}-${fallbackSeq}`;
+}
+
 export interface MockTransportOptions {
 	/** 基目录（不存在会自动创建）。 */
 	dir: string;
@@ -37,7 +47,7 @@ function readInboundEvent(raw: unknown): InboundEvent | undefined {
 	if (!("targetId" in raw) || typeof raw.targetId !== "string" || !raw.targetId) return undefined;
 	if (!("content" in raw) || typeof raw.content !== "string") return undefined;
 	const senderId = "senderId" in raw && typeof raw.senderId === "string" ? raw.senderId : raw.targetId;
-	const messageId = "messageId" in raw && typeof raw.messageId === "string" ? raw.messageId : `mock-${Date.now()}`;
+	const messageId = "messageId" in raw && typeof raw.messageId === "string" ? raw.messageId : fallbackMessageId();
 	const timestamp = "timestamp" in raw && typeof raw.timestamp === "number" ? raw.timestamp : Date.now();
 	const event: InboundEvent = { scope: raw.scope, targetId: raw.targetId, senderId, content: raw.content, messageId, timestamp };
 	if ("senderName" in raw && typeof raw.senderName === "string") event.senderName = raw.senderName;

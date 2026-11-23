@@ -7,6 +7,7 @@
  */
 import type { QqBotConfig } from "./config";
 import { formatInboundBody } from "./inbound-text";
+import { InboundDedupe } from "./inbound-dedupe";
 import type { InboundDelivery } from "./bridge";
 import type { QqLogger } from "./log";
 import type { PeerDirectory, PeerRecord } from "./peers";
@@ -16,8 +17,8 @@ import { DEFAULT_CHANNEL_TIMEOUTS, withTimeout, type ChannelTimeouts } from "./t
 import type { TranscriptEntry } from "./transcript";
 import type { InboundEvent, MediaKind, MediaSource, OutboundTarget, QqTransport } from "./types";
 
-/** 入站处理结果：已投递给宿主 / 被策略跳过 / 被命令层就地消费。 */
-export type InboundOutcome = "delivered" | "skipped" | "handled";
+/** 入站处理结果：已投递给宿主 / 被策略跳过 / 被命令层就地消费 / 平台重推的重复消息。 */
+export type InboundOutcome = "delivered" | "skipped" | "handled" | "duplicate";
 
 export interface QqTimers {
 	setInterval: (fn: () => void, ms: number) => Timer;
@@ -47,6 +48,8 @@ export interface QqChannelOptions {
 	onOutbound?: (peerId: string) => void;
 	/** 出网调用预算（默认见 DEFAULT_CHANNEL_TIMEOUTS）；单测注入小值。 */
 	timeouts?: Partial<ChannelTimeouts>;
+	/** 入站幂等表（默认见 src/inbound-dedupe.ts）；单测注入自定义 TTL。 */
+	dedupe?: InboundDedupe;
 	/**
 	 * 转录落盘（Agent Hub 的转录视图据此显示**完整**消息，卡片正文是截断过的）。
 	 * 只记「真的进了会话」的入站与我们发出的出站；被准入策略挡下的不记。
@@ -67,12 +70,14 @@ export interface ChannelStatus {
 
 export class QqChannel {
 	readonly #options: QqChannelOptions;
+	readonly #dedupe: InboundDedupe;
 	#running = false;
 	#typingTarget?: OutboundTarget;
 	#typingTimer?: Timer;
 
 	constructor(options: QqChannelOptions) {
 		this.#options = options;
+		this.#dedupe = options.dedupe ?? new InboundDedupe();
 	}
 
 	get running(): boolean {
@@ -113,6 +118,15 @@ export class QqChannel {
 		if (!decision.accept) {
 			this.#options.logger.debug?.("QQ 入站被跳过", { reason: decision.reason, scope: event.scope });
 			return "skipped";
+		}
+		// 平台会重推同一条消息（见 src/inbound-dedupe.ts）：一次入站只认一次，
+		// 否则重复进上下文、重复触发命令，回复也会跟着发两遍。
+		if (!this.#dedupe.accept(event)) {
+			this.#options.logger.debug?.("QQ 入站重复投递，已丢弃", {
+				scope: event.scope,
+				messageId: event.messageId,
+			});
+			return "duplicate";
 		}
 		const peer = this.#options.peers.ensure(event);
 		// 转录在 intercept **之前**记：这是渠道收发的全量账（含被拦下的命令/静音消息的原文），
