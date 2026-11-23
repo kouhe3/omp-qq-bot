@@ -29,7 +29,13 @@ import { ensureCommandPanel, type PanelInstallResult } from "./src/panels";
 import { DEFAULT_CHANNEL_TIMEOUTS, withTimeout } from "./src/timeout";
 import { formatTranscriptDigest, PeerTranscripts } from "./src/transcript";
 import { encodePeerId } from "./src/peer-id";
-import { lastAssistantText, ReplyGuard, runReplyFallback } from "./src/reply-guard";
+import {
+	lastAssistantText,
+	ReplyGuard,
+	runReplyFallback,
+	shouldRunReplyFallback,
+	type ReplyFallbackRunOptions,
+} from "./src/reply-guard";
 import { stripControl } from "./src/sanitize";
 import { applyQqStatus, QQ_STATUS_KEY, type StatusUiHost } from "./src/status";
 import { defineQqTool, type QqToolDeps } from "./src/tool";
@@ -436,7 +442,12 @@ async function disconnectQq(target: QqRuntime): Promise<string> {
  * 「一轮结束但对方什么都没收到」的兜底（见 src/reply-guard.ts）：
  * 决策逻辑在 reply-guard.ts，这里只负责把宿主能力接进去。
  */
-async function dispatchReplyFallback(pi: ExtensionAPI, target: QqRuntime, replyText: string | undefined): Promise<void> {
+async function dispatchReplyFallback(
+	pi: ExtensionAPI,
+	target: QqRuntime,
+	replyText: string | undefined,
+	options: ReplyFallbackRunOptions = {},
+): Promise<void> {
 	await runReplyFallback(
 		{
 			mode: target.config.replyFallback,
@@ -454,6 +465,7 @@ async function dispatchReplyFallback(pi: ExtensionAPI, target: QqRuntime, replyT
 				),
 		},
 		replyText,
+		options,
 	);
 }
 
@@ -701,9 +713,13 @@ export default function (pi: ExtensionAPI): void {
 		const current = runtime;
 		if (!current) return;
 		current.channel.stopTyping();
-		// 会话已排好后续（重试/继续），这轮不是终态，别在这儿催回复。
-		if (event.willContinue) return;
-		await dispatchReplyFallback(pi, current, lastAssistantText(event.messages ?? []));
+		// 会话已排好后续（重试/压缩/提醒/排队 steer）：这轮不是终态，马上还有一轮，别催。
+		// 但「等后台任务（bg job）」不算 agent 自己排的后续：agent 已经把控制权交回，
+		// 可能很久都不会再醒（`awaitingAsyncWork`），对方不能跟着干等——照常兜底。
+		if (!shouldRunReplyFallback(event)) return;
+		await dispatchReplyFallback(pi, current, lastAssistantText(event.messages ?? []), {
+			awaitingAsyncWork: event.awaitingAsyncWork === true,
+		});
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {

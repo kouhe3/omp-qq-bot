@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { lastAssistantText, ReplyGuard, runReplyFallback } from "../src/reply-guard";
+import { lastAssistantText, ReplyGuard, runReplyFallback, shouldRunReplyFallback } from "../src/reply-guard";
 import { silentLogger } from "../src/log";
 
 /** 组装一份可控的兜底依赖。 */
@@ -174,5 +174,44 @@ describe("runReplyFallback", () => {
 			const h = fallbackDeps(mode);
 			expect(await runReplyFallback(h.deps, "pong")).toBe("none");
 		}
+	});
+});
+
+describe("shouldRunReplyFallback", () => {
+	test("终态 settle 兜底", () => {
+		expect(shouldRunReplyFallback({})).toBe(true);
+		expect(shouldRunReplyFallback({ willContinue: false })).toBe(true);
+	});
+
+	test("等后台任务（awaitingAsyncWork）也算停下：必须兜底", () => {
+		expect(shouldRunReplyFallback({ willContinue: true, awaitingAsyncWork: true })).toBe(true);
+	});
+
+	test("agent 自己排好的后续（重试/压缩/提醒）跳过", () => {
+		expect(shouldRunReplyFallback({ willContinue: true })).toBe(false);
+		expect(shouldRunReplyFallback({ willContinue: true, awaitingAsyncWork: false })).toBe(false);
+	});
+});
+
+describe("runReplyFallback：等后台任务的那次 settle", () => {
+	test("remind 照常提醒（对方不能跟着等 bg job）", async () => {
+		const h = fallbackDeps("remind");
+		h.guard.markAwaitingReply("qq-c2c-a", "m1");
+		expect(await runReplyFallback(h.deps, "我先跑一下", { awaitingAsyncWork: true })).toBe("reminded");
+		expect(h.notified).toHaveLength(1);
+		expect(h.sent).toEqual([]);
+		// 提醒过但没被清掉：任务结束后的终态还能继续兜底/等模型回复。
+		expect(h.guard.size()).toBe(1);
+	});
+
+	test("relay 不代发，待回复留给终态（避免把「稍等」当成答案）", async () => {
+		const h = fallbackDeps("relay");
+		h.guard.markAwaitingReply("qq-c2c-a", "m1");
+		expect(await runReplyFallback(h.deps, "我先跑一下，稍等", { awaitingAsyncWork: true })).toBe("none");
+		expect(h.sent).toEqual([]);
+		expect(h.guard.size()).toBe(1);
+		// 任务结束、真正的一轮跑完后，答案才会发出去。
+		expect(await runReplyFallback(h.deps, "任务跑完了：结果 42")).toBe("relayed");
+		expect(h.sent).toEqual([{ peerId: "qq-c2c-a", text: "任务跑完了：结果 42" }]);
 	});
 });

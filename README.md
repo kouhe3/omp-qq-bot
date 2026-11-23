@@ -206,12 +206,12 @@ e2e 断言：两个进程、一条入站 → **恰好一条回复、恰好一个
 
 模型对聊天场景的惯例是把答案写在自己的输出里，而宿主对**主 agent 不做任何代发**（`pi.sendMessage` 只是把入站消息放进上下文）→ 一轮跑完、QQ 那边什么都没收到，模型却以为答了。渠道越像「peer」，这种错觉越容易发生；这也是不接 IRC 的另一个理由——IRC 路径天然让模型以为「回一条消息」是写正文。
 
-`src/reply-guard.ts`：入站投给模型时登记「对方在等回复」，任何出站（`qq` 工具 send / 命令回复 / `/qq send`）清掉标记；`agent_end`（且 `willContinue !== true`）时按 `replyFallback` 兜底：
+`src/reply-guard.ts`：入站投给模型时登记「对方在等回复」，任何出站（`qq` 工具 send / 命令回复 / `/qq send`）清掉标记；`agent_end` 时按 `replyFallback` 兜底。何时算「这轮结束」见 `shouldRunReplyFallback`：`willContinue !== true` 是终态；`willContinue + awaitingAsyncWork` 是**等后台任务（bg job）的 yield**（agent 已交回控制权，可能很久都不会再醒）——同样兜底，否则对方只能干等；只有 agent 自己排好后续（重试/压缩/todo 提醒/排队 steer，`willContinue` 且无 `awaitingAsyncWork`）才跳过：
 
 | 模式 | 行为 |
 |---|---|
 | `remind`（默认） | 注入一条 aside 提醒（`qq:reply-reminder`）——这里**故意不用入站的 `steer`**：提醒发生在 `agent_end`（一轮已经结束，没有可打断的 run），`aside` 在空闲会话上照样起一轮，没必要再抢一次；**同一个入站只提醒一次**，避免与模型 ping-pong |
-| `relay` | 直接把该轮最后一段助手正文发给对方（与宿主对子 agent 的 wake-relay 同构），对方永远不至于收不到话 |
+| `relay` | 直接把该轮最后一段助手正文发给对方（与宿主对子 agent 的 wake-relay 同构），对方永远不至于收不到话；**等 bg job 的 yield 不代发**——那时的正文多半只是「我先跑一下」，代发会清掉待回复标记，让任务结束后的真答案永远发不出去 |
 | `off` | 只记日志 |
 
 e2e 怎么钉住它（`test/e2e-reply-fallback.ts`）：把兜底设成最敏感的 `relay`，断言一轮结束对方**恰好**收到一条——工具发过就清掉了守门标记（兜底不动），没发则由兜底代发（不重复、也不落空）。注意 `--tools=read` / `--no-tools` 只收窄**内建**工具，扩展注册的 `qq` 照旧可调用（`resolveBuiltinToolPlan` 只处理内建名单），所以「去掉发送工具、逼出兜底」这条路对渠道扩展不成立，别再按旧口径读这条测试。

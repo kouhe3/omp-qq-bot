@@ -12,6 +12,10 @@
  *   而 `aside` 在空闲会话上一样会起一轮（宿主 `#dispatchCustomMessage`）；
  * - `relay`：直接把该轮最后一段助手文本发给对方（对方永远不至于收不到话）；
  * - `off`：只记日志。
+ *
+ * 触发条件是「这轮真的结束了」而不是「没有 `willContinue`」：等后台任务（bg job）
+ * 的 settle 也带 `willContinue`，但 agent 已经把控制权交回、可能很久不会再醒，
+ * 这种 yield 必须照常兜底（见 `shouldRunReplyFallback`）。
  */
 
 import type { QqLogger } from "./log";
@@ -135,8 +139,34 @@ export interface ReplyFallbackDeps {
 	logger: QqLogger;
 }
 
+/** `runReplyFallback` 的调用上下文（来自 `agent_end` 的 settle 形状）。 */
+export interface ReplyFallbackRunOptions {
+	/**
+	 * 这一轮只是把控制权交回后台任务（`agent_end.awaitingAsyncWork`），不是终态。
+	 * `remind` 照常提醒（后台任务可能很久才唤醒下一轮，对方不能一直干等）；
+	 * `relay` 不代发——此时的正文多半只是「我先跑一下」，真正的答案在任务结束后的
+	 * 那一轮，现在代发会清掉待回复标记，反而让答案永远发不出去。
+	 */
+	awaitingAsyncWork?: boolean;
+}
+
 /**
- * 一轮结束时的兜底（在 agent_end 且 `willContinue !== true` 时调用）。
+ * `agent_end` 是否该跑兜底。
+ *
+ * `willContinue` 同时覆盖两种情况：agent 自己排好了后续（重试/压缩/todo 提醒/
+ * 排队 steer），以及只是等后台任务（bg job）的结果再醒。前者马上还有一轮，不必催；
+ * 后者 agent 已经把控制权交回、可能很久不会再醒，对方还在等回复，必须照常兜底。
+ * 宿主用 `awaitingAsyncWork` 区分这两种 settle（老宿主不区分，按「有后续」处理）。
+ */
+export function shouldRunReplyFallback(event: {
+	willContinue?: boolean;
+	awaitingAsyncWork?: boolean;
+}): boolean {
+	return event.willContinue !== true || event.awaitingAsyncWork === true;
+}
+
+/**
+ * 一轮结束时的兜底（在 agent_end 且 {@link shouldRunReplyFallback} 为真时调用）。
  *
  * - `relay`：把该轮最后一段助手正文代发给所有还在等的 peer；
  * - `remind`：注入一条提醒（同一个入站只提醒一次）；
@@ -145,8 +175,11 @@ export interface ReplyFallbackDeps {
 export async function runReplyFallback(
 	deps: ReplyFallbackDeps,
 	replyText: string | undefined,
+	options: ReplyFallbackRunOptions = {},
 ): Promise<ReplyFallbackOutcome> {
 	if (deps.mode === "relay") {
+		// 等后台任务的 settle 不是终态：现在代发会把待回复标记清掉，真答案反而丢失。
+		if (options.awaitingAsyncWork === true) return "none";
 		const pending = deps.guard.takeAll();
 		if (pending.length === 0) return "none";
 		if (!replyText) {
