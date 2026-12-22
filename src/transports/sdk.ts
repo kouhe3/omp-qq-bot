@@ -59,6 +59,18 @@ function toEpochMs(raw: string | number): number {
 	return Number.isNaN(parsed) ? Date.now() : parsed;
 }
 
+/**
+ * 群聊消息是否 @ 了机器人。
+ *
+ * 平台的 `GROUP_AT_MESSAGE_CREATE` 事件本身只在 @机器人 时下发，且实测 payload
+ * 不带 `mentions` 字段（只有 `content` 里被剥掉 @ 后的正文）；因此必须先认事件名。
+ * 带 `mentions` 的事件再按 `is_you` 兜底判定。
+ */
+export function isGroupMentioned(msg: { rawEventType: string; mentions?: ReadonlyArray<{ is_you?: boolean }> }): boolean {
+	if (msg.rawEventType === "GROUP_AT_MESSAGE_CREATE") return true;
+	return msg.mentions?.some(mention => mention.is_you === true) === true;
+}
+
 /** 把 SDK 的裸错误补上「用户该怎么办」，模型/用户看到的是可操作信息。 */
 function describeSendError(error: unknown): Error {
 	if (error instanceof ApiError) {
@@ -201,7 +213,7 @@ export class SdkTransport implements QqTransport {
 			messageId: msg.messageId,
 			timestamp: toEpochMs(msg.timestamp),
 			// 群聊没有 @ 视为旁听；私聊恒为定向消息。
-			mentioned: msg.kind === "group" ? msg.mentions?.some(mention => mention.is_you === true) === true : undefined,
+			mentioned: msg.kind === "group" ? isGroupMentioned(msg) : undefined,
 			...(attachments.length ? { attachments } : {}),
 			...(state.quote?.text?.trim() ? { quote: state.quote.text.trim() } : {}),
 			...(history.length ? { history } : {}),
