@@ -10,6 +10,7 @@ import type { InboundDelivery } from "../src/bridge";
 import { QqChannel } from "../src/channel";
 import type { QqBotConfig } from "../src/config";
 import { silentLogger } from "../src/log";
+import { encodePeerId } from "../src/peer-id";
 import type { PeerDirectory, PeerRecord } from "../src/peers";
 import type { InboundEvent, MediaSource, OutboundTarget, QqTransport } from "../src/types";
 
@@ -107,12 +108,31 @@ describe("QqChannel 入站", () => {
 
 	function inboundChannel(options: {
 		intercept?: (event: InboundEvent, peer: PeerRecord) => Promise<boolean>;
+		config?: Partial<QqBotConfig>;
 	}) {
 		const deliveries: InboundDelivery[] = [];
 		const typing: OutboundTarget[] = [];
-		const transcripts: { peerId: string; text: string }[] = [];
+		const transcripts: { peerId: string; text: string; senderName?: string }[] = [];
+		const ensureCalls: { event: InboundEvent; options?: { passive?: boolean } }[] = [];
+		const directory = {
+			ensure: (event: InboundEvent, ensureOptions?: { passive?: boolean }) => {
+				ensureCalls.push({ event, ...(ensureOptions ? { options: ensureOptions } : {}) });
+				return {
+					id: encodePeerId(event.scope, event.targetId),
+					scope: event.scope,
+					targetId: event.targetId,
+					displayName: event.targetId,
+					lastSeen: 0,
+				} satisfies PeerRecord;
+			},
+			resolve: () => PEER,
+			list: () => [PEER],
+			touch: () => {},
+			alias: () => true,
+			serialize: () => ({ version: 1, peers: [PEER] }),
+		} as unknown as PeerDirectory;
 		const channel = new QqChannel({
-			config: config(),
+			config: { ...config(), ...options.config },
 			transport: {
 				kind: "mock",
 				start: async () => {},
@@ -123,15 +143,18 @@ describe("QqChannel 入站", () => {
 					typing.push(target);
 				},
 			},
-			peers: peers(),
+			peers: directory,
 			deliver: delivery => {
 				deliveries.push(delivery);
 			},
 			logger: silentLogger,
-			transcript: { record: (peerId, entry) => transcripts.push({ peerId, text: entry.text }) },
+			transcript: {
+				record: (peerId, entry) =>
+					transcripts.push({ peerId, text: entry.text, ...(entry.senderName ? { senderName: entry.senderName } : {}) }),
+			},
 			...(options.intercept ? { intercept: options.intercept } : {}),
 		});
-		return { channel, deliveries, typing, transcripts };
+		return { channel, deliveries, typing, transcripts, ensureCalls };
 	}
 
 	test("入站：渲染正文（含回复指引与 peer id）后交给注入面，私聊还开输入态", async () => {
@@ -182,5 +205,110 @@ describe("QqChannel 入站", () => {
 		expect(await channel.handleInbound(event)).toBe("delivered");
 		expect(await channel.handleInbound({ ...event, messageId: "m2", timestamp: event.timestamp + 1 })).toBe("delivered");
 		expect(deliveries).toHaveLength(2);
+	});
+
+	test("群聊未 @ 的群文件：只旁听写转录（含下载 URL），不投递、不走命令拦截", async () => {
+		let intercepted = 0;
+		const { channel, deliveries, typing, transcripts, ensureCalls } = inboundChannel({
+			intercept: async () => {
+				intercepted += 1;
+				return true;
+			},
+		});
+		const file: InboundEvent = {
+			scope: "group",
+			targetId: "G1",
+			senderId: "M1",
+			senderName: "老王",
+			content: "",
+			messageId: "g1",
+			timestamp: 10,
+			mentioned: false,
+			attachments: [
+				{ contentType: "file", filename: "报告.pdf", url: "https://multimedia.nt.qq.com.cn/download?fileid=x&rkey=y" },
+			],
+		};
+		expect(await channel.handleInbound(file)).toBe("observed");
+		expect(deliveries).toHaveLength(0);
+		expect(typing).toHaveLength(0);
+		expect(intercepted).toBe(0);
+		expect(transcripts).toEqual([
+			{
+				peerId: "qq-group-g1",
+				text: "[文件 报告.pdf]\nhttps://multimedia.nt.qq.com.cn/download?fileid=x&rkey=y",
+				senderName: "老王",
+			},
+		]);
+		expect(ensureCalls[0]?.options).toEqual({ passive: true });
+
+		// 平台重推同一条旁听消息：不重复记转录。
+		expect(await channel.handleInbound({ ...file })).toBe("duplicate");
+		expect(transcripts).toHaveLength(1);
+	});
+
+	test("群聊未 @ 旁听 + 随后 @：只有 @ 的那条投递进会话", async () => {
+		const { channel, deliveries, transcripts, ensureCalls } = inboundChannel({});
+		const file: InboundEvent = {
+			scope: "group",
+			targetId: "G1",
+			senderId: "M1",
+			content: "",
+			messageId: "g1",
+			timestamp: 10,
+			mentioned: false,
+			attachments: [{ contentType: "file", filename: "报告.pdf", url: "https://example/报告.pdf" }],
+		};
+		expect(await channel.handleInbound(file)).toBe("observed");
+		const mention: InboundEvent = {
+			scope: "group",
+			targetId: "G1",
+			senderId: "M2",
+			senderName: "小李",
+			content: "看下刚才的文件",
+			messageId: "g2",
+			timestamp: 11,
+			mentioned: true,
+		};
+		expect(await channel.handleInbound(mention)).toBe("delivered");
+		expect(deliveries).toHaveLength(1);
+		expect(deliveries[0]?.from).toBe("qq-group-g1");
+		expect(deliveries[0]?.body).toContain("成员 小李");
+		expect(transcripts.map(entry => entry.text)).toEqual([
+			"[文件 报告.pdf]\nhttps://example/报告.pdf",
+			"看下刚才的文件",
+		]);
+		expect(ensureCalls.map(call => call.options)).toEqual([{ passive: true }, { passive: false }]);
+	});
+
+	test("群聊 requireMention=false：未 @ 消息也照常投递", async () => {
+		const { channel, deliveries } = inboundChannel({ config: { requireMention: false } });
+		const event: InboundEvent = {
+			scope: "group",
+			targetId: "G1",
+			senderId: "M1",
+			content: "随便聊聊",
+			messageId: "g1",
+			timestamp: 10,
+			mentioned: false,
+		};
+		expect(await channel.handleInbound(event)).toBe("delivered");
+		expect(deliveries).toHaveLength(1);
+	});
+
+	test("群白名单外不旁听：跳过且不登记会话、不写转录", async () => {
+		const { channel, deliveries, transcripts, ensureCalls } = inboundChannel({ config: { groups: ["GALLOWED"] } });
+		const event: InboundEvent = {
+			scope: "group",
+			targetId: "Gother",
+			senderId: "M1",
+			content: "不该被记录",
+			messageId: "g1",
+			timestamp: 10,
+			mentioned: false,
+		};
+		expect(await channel.handleInbound(event)).toBe("skipped");
+		expect(deliveries).toHaveLength(0);
+		expect(transcripts).toHaveLength(0);
+		expect(ensureCalls).toHaveLength(0);
 	});
 });

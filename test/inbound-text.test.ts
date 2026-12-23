@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatInboundBody } from "../src/inbound-text";
+import { formatInboundBody, formatInboundTranscriptText } from "../src/inbound-text";
 import { decodePeerId, encodePeerId, sanitizeIdPart } from "../src/peer-id";
 import type { InboundEvent } from "../src/types";
 
@@ -94,5 +94,33 @@ describe("formatInboundBody", () => {
 	test("回复指引在正文被截断后依然完整（指引必须在最后）", () => {
 		const body = formatInboundBody(event({ content: "x".repeat(9_000) }), 5);
 		expect(body.endsWith('回复：qq 工具 {"action":"send","peer":"qq-c2c-a1b2c3","text":"<正文>"}')).toBe(true);
+	});
+});
+
+describe("formatInboundTranscriptText", () => {
+	test("写正文 + 引用 + 附件 URL（群文件下载用），不含群历史与回复指引", () => {
+		const text = formatInboundTranscriptText(
+			event({
+				content: "",
+				quote: "被引用的内容",
+				attachments: [
+					{ contentType: "file", filename: "报告.pdf", url: "https://multimedia.nt.qq.com.cn/download?fileid=x&rkey=y" },
+					{ contentType: "audio/silk", url: "https://c2c.example/2.silk", asrText: "语音转文字" },
+				],
+				history: [{ senderId: "M1", content: "旧消息", timestamp: 1 }],
+			}),
+		);
+		expect(text).toBe(
+			"引用消息：被引用的内容\n\n" +
+				"[文件 报告.pdf]\nhttps://multimedia.nt.qq.com.cn/download?fileid=x&rkey=y\n\n" +
+				"[语音] ASR: 语音转文字\nhttps://c2c.example/2.silk",
+		);
+		expect(text).not.toContain("回复：qq 工具");
+		expect(text).not.toContain("旧消息");
+	});
+
+	test("正文原样落盘（不截断）", () => {
+		const long = "字".repeat(9_000);
+		expect(formatInboundTranscriptText(event({ content: long }))).toBe(long);
 	});
 });

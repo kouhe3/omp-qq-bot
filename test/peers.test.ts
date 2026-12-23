@@ -26,6 +26,22 @@ describe("PeerDirectory", () => {
 		expect(peers.get("qq-c2c-a1b2c3")).toMatchObject({ lastMsgId: "m2", lastSeen: 2 });
 	});
 
+	test("旁听登记（passive）：不覆盖已有会话的 lastSeen/lastMsgId，新建也不写 lastMsgId", () => {
+		const peers = new PeerDirectory({ limit: 10 });
+		peers.ensure(inboundEvent({ messageId: "m1", timestamp: 1 }));
+		peers.ensure(inboundEvent({ messageId: "m2", timestamp: 2 }), { passive: true });
+		expect(peers.get("qq-c2c-a1b2c3")).toMatchObject({ lastMsgId: "m1", lastSeen: 1 });
+
+		const group = peers.ensure(inboundEvent({ scope: "group", targetId: "G1", messageId: "g1", timestamp: 3 }), {
+			passive: true,
+		});
+		expect(group.id).toBe("qq-group-g1");
+		expect(group.lastMsgId).toBeUndefined();
+		// 首次 @ 之后才拿到被动回复凭据。
+		peers.ensure(inboundEvent({ scope: "group", targetId: "G1", messageId: "g2", timestamp: 4 }));
+		expect(peers.get("qq-group-g1")).toMatchObject({ lastMsgId: "g2", lastSeen: 4 });
+	});
+
 	test("describePeer 显示前净化：别名里的 ESC/OSC 不进运维者终端（SEC-001）", () => {
 		const peers = new PeerDirectory({ limit: 10 });
 		const peer = peers.ensure(inboundEvent());

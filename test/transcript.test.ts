@@ -79,6 +79,16 @@ describe("PeerTranscripts", () => {
 		expect(store.tail(PEER, 1)[0]?.text).toBe("老王: 在吗");
 	});
 
+	test("群文件附件转录：tail 与 digest 都带完整下载 URL（qq log 回去下载）", async () => {
+		const store = transcripts();
+		const url = `https://multimedia.nt.qq.com.cn/download?appid=1&fileid=abc&rkey=${"r".repeat(200)}&spec=0`;
+		store.record("qq-group-g1", { role: "user", text: `[文件 报告.pdf]\n${url}`, senderName: "老王" });
+		const entries = store.tail("qq-group-g1", 5);
+		expect(entries[0]?.text).toBe(`老王: [文件 报告.pdf]\n${url}`);
+		const digest = formatTranscriptDigest(entries, store.pathFor("qq-group-g1"));
+		expect(digest).toContain(url);
+	});
+
 	test("tail 只取最近 N 条且保持旧→新顺序；坏行跳过", async () => {
 		const store = transcripts();
 		for (const text of ["一", "二", "三", "四"]) store.record(PEER, { role: "user", text });

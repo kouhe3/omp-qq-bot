@@ -53,6 +53,15 @@ export interface PeerDirectoryOptions {
 	now?: () => number;
 }
 
+export interface PeerEnsureOptions {
+	/**
+	 * 旁听消息（群未 @ 机器人）只登记会话，不把这次入站当出站凭据：
+	 * 不更新已有 peer 的 lastSeen、不覆盖 lastMsgId（否则被动回复会用到
+	 * 消息范围外/过期的 msg_id）。新建时也不写 lastMsgId。
+	 */
+	passive?: boolean;
+}
+
 export class PeerDirectory {
 	readonly #options: PeerDirectoryOptions;
 	readonly #peers = new Map<string, PeerRecord>();
@@ -66,10 +75,14 @@ export class PeerDirectory {
 	}
 
 	/** 入站消息带来的会话：不存在就登记，存在就刷新活跃时间。 */
-	ensure(event: Pick<InboundEvent, "scope" | "targetId" | "messageId" | "timestamp">): PeerRecord {
+	ensure(
+		event: Pick<InboundEvent, "scope" | "targetId" | "messageId" | "timestamp">,
+		options: PeerEnsureOptions = {},
+	): PeerRecord {
 		const id = encodePeerId(event.scope, event.targetId);
 		const existing = this.#peers.get(id);
 		if (existing) {
+			if (options.passive) return existing;
 			existing.targetId = event.targetId;
 			existing.lastSeen = event.timestamp;
 			existing.lastMsgId = event.messageId;
@@ -83,7 +96,7 @@ export class PeerDirectory {
 			targetId: event.targetId,
 			displayName: defaultDisplayName(event.scope, event.targetId),
 			lastSeen: event.timestamp,
-			lastMsgId: event.messageId,
+			...(options.passive ? {} : { lastMsgId: event.messageId }),
 		};
 		this.#peers.set(id, record);
 		this.#evictOverflow(record);

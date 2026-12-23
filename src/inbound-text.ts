@@ -8,10 +8,42 @@
  * 见 src/bridge.ts：这里的输出会进不做转义的 TUI 文本组件。
  */
 import { encodePeerId, shortenId } from "./peer-id";
-import type { InboundEvent } from "./types";
+import type { InboundAttachment, InboundEvent } from "./types";
 
 /** 正文上限；超出截断并注明，避免长文把上下文吃光。 */
 const MAX_BODY_CHARS = 8_000;
+
+/** 附件展示：`[类型 文件名] ASR` + 下一行 URL；卡片与转录共用同一口径。 */
+function describeAttachment(attachment: InboundAttachment): [string, string] {
+	const label = attachment.contentType.startsWith("image")
+		? "图片"
+		: attachment.contentType.startsWith("video")
+			? "视频"
+			: attachment.contentType.startsWith("audio") || attachment.contentType.includes("silk")
+				? "语音"
+				: "文件";
+	const asr = attachment.asrText?.trim() ? ` ASR: ${attachment.asrText.trim()}` : "";
+	const name = attachment.filename ? ` ${attachment.filename}` : "";
+	return [`[${label}${name}]${asr}`, attachment.url];
+}
+
+/**
+ * 转录落盘用的原文：正文 + 引用 + 附件（含下载 URL），不含群历史、卡片标识与回复指引。
+ * 群全量消息（含未 @ 的旁听消息）用它留全量账；模型 `qq log` 靠附件 URL 回去下载。
+ */
+export function formatInboundTranscriptText(event: InboundEvent): string {
+	const lines: string[] = [];
+	if (event.content.trim()) lines.push(event.content.trim());
+	if (event.quote?.trim()) {
+		if (lines.length > 0) lines.push("");
+		lines.push(`引用消息：${event.quote.trim()}`);
+	}
+	for (const attachment of event.attachments ?? []) {
+		if (lines.length > 0) lines.push("");
+		lines.push(...describeAttachment(attachment));
+	}
+	return lines.join("\n").trim();
+}
 
 export function formatInboundBody(event: InboundEvent, maxHistory: number): string {
 	const lines: string[] = [];
@@ -24,16 +56,7 @@ export function formatInboundBody(event: InboundEvent, maxHistory: number): stri
 	if (event.quote?.trim()) lines.push("", `引用消息：${event.quote.trim()}`);
 
 	for (const attachment of event.attachments ?? []) {
-		const label = attachment.contentType.startsWith("image")
-			? "图片"
-			: attachment.contentType.startsWith("video")
-				? "视频"
-				: attachment.contentType.startsWith("audio") || attachment.contentType.includes("silk")
-					? "语音"
-					: "文件";
-		const asr = attachment.asrText?.trim() ? ` ASR: ${attachment.asrText.trim()}` : "";
-		const name = attachment.filename ? ` ${attachment.filename}` : "";
-		lines.push("", `[${label}${name}]${asr}`, attachment.url);
+		lines.push("", ...describeAttachment(attachment));
 	}
 
 	const history = (event.history ?? []).slice(-maxHistory);

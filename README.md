@@ -63,7 +63,7 @@ pi.sendMessage(
 cd ~/.omp/agent/extensions/tencent_qq_bot
 bun install
 bun x tsc --noEmit   # 类型检查
-bun test             # 125 项单测
+bun test             # 157 项单测
 bun run e2e          # 九段端到端（不需要 QQ 凭据；e2e:tui / e2e:log 起真 TUI）
 ```
 
@@ -90,7 +90,7 @@ bun run e2e          # 九段端到端（不需要 QQ 凭据；e2e:tui / e2e:log
 
 | 默认 | 值 | 代价 |
 |---|---|---|
-| `requireMention` | `true` | 不 @ 的群消息看不到（QQ 平台本身也不推未 @ 消息） |
+| `requireMention` | `true` | 群聊仅 @机器人 时投递进会话；未 @ 的群消息只写转录不唤起模型（需 QQ 平台开启「接收所有消息」，否则平台只推 @ 消息） |
 | `groups` | `"*"` | 靠 @ 门控；想收窄填群白名单 |
 | `commands.inGroups` | `false` | 群里任何人都能发命令太危险，默认只在私聊可用 |
 | `commands.allowFrom` | `[]` | **空 = 私聊不限**：谁能给机器人发私聊，谁就能用 `/stop`（打断当前一轮）、`/compact`（压缩你的上下文）、`/quiet`、`/alias`。要收窄就填允许的 openid（见 §7） |
@@ -142,7 +142,7 @@ bun run e2e          # 九段端到端（不需要 QQ 凭据；e2e:tui / e2e:log
 | 入口 | 谁能用 | 说明 |
 |---|---|---|
 | `/qq log <peer> [条数]` | 人（TUI） | 打印最近 N 条转录（含头部：完整转录文件路径；单条 >2000 字符按条截断并提示看文件） |
-| `qq log`（工具动作） | 模型 | 同一份渲染（`formatTranscriptDigest`），条数参数 `limit` |
+| `qq log`（工具动作） | 模型 | 同一份渲染（`formatTranscriptDigest`），条数参数 `limit`；群聊未 @ 的旁听消息也在转录里，附件/群文件带下载 URL |
 | `omp render <转录文件> --plain` | 人（终端） | **今天就能看**：把 peer 的 jsonl 丢进宿主自己的转录渲染管线（`omp render`，同一套组件） |
 
 Agent Hub 里**没有** QQ 行：QQ 会话不注册进 AgentRegistry（§2），这也是为什么「看消息」必须有自己的入口。
@@ -152,7 +152,13 @@ Agent Hub 里**没有** QQ 行：QQ 会话不注册进 AgentRegistry（§2），
 - 记的是**原文**（含群聊他人发言），仅本机可见；单文件超 4 MB 自动轮转（保留尾部 512 KB 的完整行），`tail` 只读文件尾 256 KB。
 - peer 被 LRU 淘汰或 `forget` 后文件**保留**（历史不因目录淘汰而消失；想清就删该目录）。
 - POSIX 上目录按 `0700`、文件按 `0600` 创建；文件名由 peerId 派生（有损映射，真实 openid 不会撞）。
-- 记录口径：过了准入策略的入站原文（含被命令层拦下、被静音的）＋ 我们发出的每条出站——渠道收发的全量账，不是「模型看过什么」。
+- 记录口径：白名单内非空的入站原文（正文＋引用＋附件下载 URL；含被命令层拦下、被静音的、以及群聊未 @ 的旁听消息）＋ 我们发出的每条出站——渠道收发的全量账，不是「模型看过什么」。外群/空消息不记。
+
+**群消息全量旁听 + 仅 @ 投递**（群文件下载的场景）：
+
+1. 平台侧：需要的是**消息接收范围**，不是主动推送开关。手机 QQ 群里点机器人头像进资料页 → 右上角设置 →把「机器人可获取的群聊消息范围」设为「获取群内全部消息」（对应 `bot_state.recv_msg_setting=all`，平台随后下发 `GROUP_MESSAGE_CREATE`）。「允许主动发消息」（`allow_proactive_msg`）是另一个设置，只管机器人主动推送、不决定能否收到未 @ 消息；开了它只对没有被动 `msg_id` 的出站有帮助。SDK 默认 intents 已包含 `GROUP_AND_C2C_EVENT`（`1<<25`），扩展不改配置。未开全量接收时平台仍只推 `GROUP_AT_MESSAGE_CREATE`（只含 @ 消息）。
+2. 扩展侧：`requireMention: true`（默认）下，白名单内未 @ 机器人的群消息只写转录（结果 `observed`：不投递、不起模型回合、不走斜杠命令、不更新 peer 的 `lastMsgId`）；@ 机器人的消息照常投递。`requireMention: false` 时所有白名单群消息都投递。
+3. 模型侧：`qq log {"action":"log","peer":"qq-group-…","limit":20}`（或人用 `/qq log`）读转录；群文件条目是 `[文件 文件名]` 加一行下载 URL，按 URL 取回文件即可。
 
 QQ 侧斜杠命令（客户端拦截）：`/help`、`/status`、`/list`、`/alias`、`/ping`、`/usage`、`/compact`、`/stop`、`/quiet on|off`；支持 `/命令?` 查用法；未认识的 `/xxx` 当普通消息交给模型（不静默吞）。
 
@@ -164,7 +170,7 @@ QQ 侧斜杠命令（客户端拦截）：`/help`、`/status`、`/list`、`/alia
 | 历史消息查询 | **不支持**。群/单聊只有 `POST /v2/{groups,users}/…/messages`（发送）与 `DELETE`（撤回）；要上下文只能自己缓存（宿主的 `historyBuffer`/`quoteRef` 同理） |
 | 被动回复窗口 | 单聊 **60 分钟 / 同一 msg_id 最多 4 次**；群聊 **5 分钟 / 最多 5 次**；相同 `msg_id+msg_seq` 重复发送会失败 |
 | 主动消息 | 可发但有限频；用户可在客户端关闭；单聊另有 `is_wakeup` 互动召回（每周期 1 条） |
-| 群消息范围 | 只推 @了机器人 的消息 |
+| 群消息范围 | 默认只推 @了机器人 的 `GROUP_AT_MESSAGE_CREATE`；开启「接收所有消息」后推全量 `GROUP_MESSAGE_CREATE`（字段与 `GROUP_AT_MESSAGE_CREATE` 相同，intent 同为 `1<<25`，见 §4 群消息全量旁听） |
 | 输入态 | 仅私聊可用（`msg_type=6`），窗口约 60s |
 | 撤回 | 发送后 2 分钟内 |
 
@@ -286,7 +292,7 @@ QQ 不保证 at-most-once：网络重试、重连重叠、断线后成批补投�
 
 ## 8. 验证
 
-`bun test`（125 项）：准入策略、会话目录（登记/淘汰/别名/持久化自洽、`describePeer` 显示前净化）、正文格式化（含回复指引与截断顺序）、斜杠命令路由（含渠道保留名 `qq` 拒绝转发）、`/qq` 参数切分（verb + 原样余量、引用候选与「最短命中」、多行正文不被压平）、单实例锁（含只读 `peekBotLock`、`mkdir`→`meta` 创建窗口与 `touch` 刷新目录心跳）、reply guard、状态栏文案、配置加载（文件/环境变量优先级、`QQBOT_CONFIG_PATH`）、渠道出网预算（含「transport 永不 resolve 也不挂死」的回归）、入站注入面（`sendMessage` 参数形状 + 净化）、渠道入站编排、转录格式与终端净化。
+`bun test`（157 项）：准入策略（含旁听 `record` 与投递 `accept` 分离）、会话目录（登记/淘汰/别名/持久化自洽、`describePeer` 显示前净化、旁听登记不污染 `lastMsgId`）、正文格式化（含回复指引与截断顺序、转录原文与附件 URL）、斜杠命令路由（含渠道保留名 `qq` 拒绝转发）、`/qq` 参数切分（verb + 原样余量、引用候选与「最短命中」、多行正文不被压平）、单实例锁（含只读 `peekBotLock`、`mkdir`→`meta` 创建窗口与 `touch` 刷新目录心跳）、reply guard、状态栏文案、配置加载（文件/环境变量优先级、`QQBOT_CONFIG_PATH`）、渠道出网预算（含「transport 永不 resolve 也不挂死」的回归）、入站注入面（`sendMessage` 参数形状 + 净化）、渠道入站编排（未 @ 群消息只旁听不投递、@ 才投递、requireMention 开关）、转录格式与终端净化。
 
 `bun run e2e` 九段（真实 omp 进程 + 模型，走 `mock` 传输层落盘收发，不需要 QQ 凭据）：
 
@@ -337,5 +343,5 @@ src/tool.ts             qq 工具
 src/lock.ts             单实例锁（acquire / 只读 peek）
 src/transports/sdk.ts   真实 QQ 网关（官方 SDK + 中间件链）
 src/transports/mock.ts  文件落盘传输层（e2e/离线联调）
-test/                   125 项单测 + 九段 e2e（真 TUI、完整消息、真实 sdk 路径守卫）
+test/                   157 项单测 + 九段 e2e（真 TUI、完整消息、真实 sdk 路径守卫）
 ```

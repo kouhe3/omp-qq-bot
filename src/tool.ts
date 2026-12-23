@@ -48,7 +48,7 @@ export function defineQqTool(pi: ExtensionAPI, getDeps: () => QqToolDeps | undef
 		name: "qq",
 		label: "QQ",
 		description:
-			"QQ 消息渠道（外部聊天，不是 omp 子会话：write agent://… 到不了它）。回消息用 send（peer + text）；list 查已知会话、log 读最近若干条完整消息、media 发图片/视频/语音/文件、status 看连接状态、alias 给长 openid 起人话名。入站卡片正文超过 8000 字符会被截断（出站不截断），要原文用 log。模型/人在 QQ 里说的都得用本工具回，宿主不会代发。",
+			"QQ 消息渠道（外部聊天，不是 omp 子会话：write agent://… 到不了它）。回消息用 send（peer + text）；list 查已知会话、log 读最近若干条完整消息、media 发图片/视频/语音/文件、status 看连接状态、alias 给长 openid 起人话名。入站卡片正文超过 8000 字符会被截断（出站不截断），要原文用 log；群里未 @ 的旁听消息（需 QQ 平台开启接收全部消息）也在转录里，附件/群文件会带下载 URL，用 log 取出来下载。模型/人在 QQ 里说的都得用本工具回，宿主不会代发。",
 		loadMode: "essential" as const,
 		approval: "write" as const,
 		parameters: z.object({

@@ -21,7 +21,11 @@ export interface QqBotConfig {
 	stateDir: string;
 	/** 群白名单：`"*"` 表示所有群；空数组表示不响应任何群。 */
 	groups: "*" | string[];
-	/** 群聊是否必须 @机器人 才响应。 */
+	/**
+	 * 群聊是否必须 @机器人 才投递（唤起模型/执行命令）。未 @ 的群消息不会投递，
+	 * 但白名单内非空的仍写入转录（平台开启「接收所有消息」时才有全量群消息），
+	 * 可用 `qq log` 读正文与附件下载 URL。
+	 */
 	requireMention: boolean;
 	/** 群聊随消息附带给模型的最近上下文条数。 */
 	groupHistory: number;
@@ -271,7 +275,9 @@ export function loadConfig(agentDir: string, options: QqConfigOptions = {}): QqC
 		notes.push(`未配置凭据：写入 ${config.configPath} 或设置 QQBOT_APP_ID / QQBOT_APP_SECRET`);
 	}
 	if (config.groups !== "*" && config.groups.length === 0) notes.push("群白名单为空：只响应私聊");
-	if (config.requireMention) notes.push("群聊仅在 @机器人 时响应（QQBOT_REQUIRE_MENTION=0 关闭）");
+	if (config.requireMention) {
+		notes.push("群聊仅在 @机器人 时投递（未 @ 消息只记转录，可用 qq log 读；QQBOT_REQUIRE_MENTION=0 关闭）");
+	}
 	if (config.commands.enabled) {
 		notes.push(
 			`斜杠命令：私聊可用${config.commands.inGroups ? "、群聊可用" : "（群聊禁用）"}` +

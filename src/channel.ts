@@ -6,19 +6,20 @@
  * 用假 transport 跑端到端逻辑，不需要网络。
  */
 import type { QqBotConfig } from "./config";
-import { formatInboundBody } from "./inbound-text";
+import { formatInboundBody, formatInboundTranscriptText } from "./inbound-text";
 import { InboundDedupe } from "./inbound-dedupe";
 import type { InboundDelivery } from "./bridge";
 import type { QqLogger } from "./log";
 import type { PeerDirectory, PeerRecord } from "./peers";
 import type { PanelApi } from "./panels";
+import { shortenId } from "./peer-id";
 import { decideInbound } from "./policy";
 import { DEFAULT_CHANNEL_TIMEOUTS, withTimeout, type ChannelTimeouts } from "./timeout";
 import type { TranscriptEntry } from "./transcript";
 import type { InboundEvent, MediaKind, MediaSource, OutboundTarget, QqTransport } from "./types";
 
-/** 入站处理结果：已投递给宿主 / 被策略跳过 / 被命令层就地消费 / 平台重推的重复消息。 */
-export type InboundOutcome = "delivered" | "skipped" | "handled" | "duplicate";
+/** 入站处理结果：已投递给宿主 / 旁听只记转录 / 被策略跳过 / 被命令层就地消费 / 平台重推的重复消息。 */
+export type InboundOutcome = "delivered" | "observed" | "skipped" | "handled" | "duplicate";
 
 export interface QqTimers {
 	setInterval: (fn: () => void, ms: number) => Timer;
@@ -52,7 +53,8 @@ export interface QqChannelOptions {
 	dedupe?: InboundDedupe;
 	/**
 	 * 转录落盘（Agent Hub 的转录视图据此显示**完整**消息，卡片正文是截断过的）。
-	 * 只记「真的进了会话」的入站与我们发出的出站；被准入策略挡下的不记。
+	 * 记白名单内所有入站（含未 @ 的群消息旁听，含附件 URL）与我们发出的出站；
+	 * 白名单外/空消息不记。
 	 */
 	transcript?: { record(peerId: string, entry: TranscriptEntry): void };
 }
@@ -115,7 +117,7 @@ export class QqChannel {
 
 	async handleInbound(event: InboundEvent): Promise<InboundOutcome> {
 		const decision = decideInbound(this.#options.config, event);
-		if (!decision.accept) {
+		if (!decision.record) {
 			this.#options.logger.debug?.("QQ 入站被跳过", { reason: decision.reason, scope: event.scope });
 			return "skipped";
 		}
@@ -128,16 +130,23 @@ export class QqChannel {
 			});
 			return "duplicate";
 		}
-		const peer = this.#options.peers.ensure(event);
+		// 未 @ 的群消息（全量群消息旁听）：只登记会话、记转录，不更新 lastMsgId、
+		// 不投递、不跑命令拦截/静音——只有 @ 机器人（或 requireMention=false）才进会话。
+		const peer = this.#options.peers.ensure(event, { passive: !decision.accept });
 		// 转录在 intercept **之前**记：这是渠道收发的全量账（含被拦下的命令/静音消息的原文），
-		// 原卡片正文有 8000 字符上限、命令回复也只记一半，都不是「完整消息」。被准入策略
-		// 挡下的（decideInbound 拒绝）仍不记——那些从来没被当作发给我们的消息。
+		// 原卡片正文有 8000 字符上限、命令回复也只记一半，都不是「完整消息」。写正文+引用+
+		// 附件 URL，模型 `qq log` 可以按 URL 回去下载群文件。
+		const senderName = event.senderName ?? (event.scope === "group" ? shortenId(event.senderId) : undefined);
 		this.#options.transcript?.record(peer.id, {
 			role: "user",
-			text: event.content,
+			text: formatInboundTranscriptText(event),
 			ts: event.timestamp,
-			...(event.senderName ? { senderName: event.senderName } : {}),
+			...(senderName ? { senderName } : {}),
 		});
+		if (!decision.accept) {
+			this.#options.logger.debug?.("QQ 群消息旁听记录，未投递", { reason: decision.reason, scope: event.scope });
+			return "observed";
+		}
 		if (this.#options.intercept && (await this.#options.intercept(event, peer))) return "handled";
 		const body = formatInboundBody(event, this.#options.config.groupHistory);
 		const target: OutboundTarget = { scope: peer.scope, targetId: peer.targetId, msgId: event.messageId };
